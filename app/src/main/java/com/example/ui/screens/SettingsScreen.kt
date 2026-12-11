@@ -5,13 +5,13 @@ import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.Intent
+import android.content.IntentSender
 import android.content.pm.PackageManager
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.core.content.ContextCompat
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -28,9 +28,9 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -42,9 +42,9 @@ import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AddAPhoto
 import androidx.compose.material.icons.filled.Category
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.CloudSync
@@ -58,14 +58,14 @@ import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.HelpOutline
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Payments
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.Storefront
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.TableChart
-import com.example.data.GoogleDocsSyncService
-import com.example.ui.BiometricAuthHelper
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -80,27 +80,33 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.activity.result.PickVisualMediaRequest
-import androidx.compose.material.icons.filled.AddAPhoto
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.example.data.AppSettings
 import com.example.ui.AppStrings
+import com.example.ui.BiometricAuthHelper
 import com.example.ui.GoogleDocsSyncAction
 import com.example.ui.LedgerViewModel
 import com.example.ui.LocalizationProvider
 import com.example.ui.components.ConfirmActionDialog
+import com.example.ui.components.IntentHelpers
+import com.example.ui.components.IntentHelpers.safeLaunch
 import com.example.ui.components.LiquidFilterChip
 import com.example.ui.components.LiquidGlassCard
 import com.example.ui.components.SpringyLiquidButton
@@ -110,6 +116,13 @@ import com.example.ui.theme.TallyGoldAccent
 import com.example.ui.theme.TallyRubyRed
 import java.io.File
 
+private enum class DestructiveRestoreAction {
+    IMPORT_JSON,
+    PULL_DOCS,
+    PULL_SHEETS,
+    AUTO_RESTORE
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
@@ -117,18 +130,26 @@ fun SettingsScreen(
     strings: AppStrings,
     viewModel: LedgerViewModel,
     onLockAppNow: () -> Unit = {},
+    onOpenPartySyncLogin: () -> Unit = {},
+    onOpenJoinByCode: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val partySyncState by viewModel.partySyncState.collectAsStateWithLifecycle()
+    val signedInEmail by viewModel.signedInEmail.collectAsStateWithLifecycle()
+    val pendingSyncAction by viewModel.pendingSyncAction.collectAsStateWithLifecycle()
+    val pendingCustomDocId by viewModel.pendingCustomDocId.collectAsStateWithLifecycle()
+    val pendingWelcomeRestore by viewModel.pendingWelcomeCloudRestore.collectAsStateWithLifecycle()
+
     val useDarkGlass = settings.useDarkGlassTheme
     val isSyncingDocs = uiState.isSyncingGoogleDocs
 
     var businessName by remember(settings.businessName) { mutableStateOf(settings.businessName) }
     var ownerPhone by remember(settings.ownerPhone) { mutableStateOf(settings.ownerPhone) }
     var currencySymbol by remember(settings.currencySymbol) { mutableStateOf(settings.currencySymbol) }
-    var newCategoryText by remember { mutableStateOf("") }
-    var newPaymentMethodText by remember { mutableStateOf("") }
+    var newCategoryText by rememberSaveable { mutableStateOf("") }
+    var newPaymentMethodText by rememberSaveable { mutableStateOf("") }
     var customDocInput by remember(settings.syncedGoogleDocId) {
         mutableStateOf(settings.syncedGoogleDocId)
     }
@@ -136,28 +157,69 @@ fun SettingsScreen(
         mutableStateOf(settings.syncedGoogleSheetId)
     }
 
-    var pendingSyncAction by remember { mutableStateOf(GoogleDocsSyncAction.PUSH_TO_DOCS) }
-    var pendingCustomDocId by remember { mutableStateOf<String?>(null) }
-    var signedInEmail by remember(isSyncingDocs, settings.lastSyncedAtMillis, settings.lastSheetSyncedAtMillis) {
-        mutableStateOf(GoogleDocsSyncService.getSignedInEmail(context))
-    }
-    var requestAccessEmail by remember(signedInEmail) {
+    var requestAccessEmail by rememberSaveable(signedInEmail) {
         mutableStateOf(signedInEmail ?: "")
     }
-    var showDocsSection by remember { mutableStateOf(false) }
-    var showSheetsSection by remember { mutableStateOf(false) }
-    var showAccessErrorHelp by remember { mutableStateOf(false) }
-    var categoryToDelete by remember { mutableStateOf<String?>(null) }
-    var showClearCategoriesConfirm by remember { mutableStateOf(false) }
-    var methodToDelete by remember { mutableStateOf<String?>(null) }
-    var showClearMethodsConfirm by remember { mutableStateOf(false) }
+    var showDocsSection by rememberSaveable { mutableStateOf(false) }
+    var showSheetsSection by rememberSaveable { mutableStateOf(false) }
+    var showPartySyncSection by rememberSaveable { mutableStateOf(true) }
+    var partyPhoneInput by remember(partySyncState.phone, settings.ownerPhone) {
+        mutableStateOf(partySyncState.phone.ifBlank { settings.ownerPhone })
+    }
+    var partyBizInput by remember(partySyncState.businessName, settings.businessName) {
+        mutableStateOf(partySyncState.businessName.ifBlank { settings.businessName })
+    }
+    var showAccessErrorHelp by rememberSaveable { mutableStateOf(false) }
+    var categoryToDelete by rememberSaveable { mutableStateOf<String?>(null) }
+    var showClearCategoriesConfirm by rememberSaveable { mutableStateOf(false) }
+    var methodToDelete by rememberSaveable { mutableStateOf<String?>(null) }
+    var showClearMethodsConfirm by rememberSaveable { mutableStateOf(false) }
+    var pendingDestructiveRestore by rememberSaveable { mutableStateOf<DestructiveRestoreAction?>(null) }
+    var pendingBiometricTarget by rememberSaveable { mutableStateOf<Boolean?>(null) }
 
-    val pendingWelcomeRestore by viewModel.pendingWelcomeCloudRestore.collectAsStateWithLifecycle()
+    val isDocConnected = settings.syncedGoogleDocId.isNotBlank()
+    val isSheetConnected = settings.syncedGoogleSheetId.isNotBlank()
+    val isSignedIn = !signedInEmail.isNullOrBlank()
+
+    val show403HelpControl = shouldShowAccess403Help(
+        isSignedIn = isSignedIn,
+        isDocConnected = isDocConnected,
+        isSheetConnected = isSheetConnected,
+        lastSyncedAtMillis = settings.lastSyncedAtMillis,
+        lastSheetSyncedAtMillis = settings.lastSheetSyncedAtMillis,
+        lastSyncError = settings.lastSyncError,
+        isSyncFailedOfflineMode = uiState.isSyncFailedOfflineMode
+    )
+
+    LaunchedEffect(Unit) {
+        viewModel.refreshSignedInEmail()
+    }
+
+    LaunchedEffect(show403HelpControl) {
+        if (!show403HelpControl && showAccessErrorHelp) {
+            showAccessErrorHelp = false
+        }
+    }
+
+    // Top-level biometric credential launcher (never inside a LazyColumn item)
+    val biometricCredentialLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val target = pendingBiometricTarget
+        pendingBiometricTarget = null
+        if (result.resultCode == Activity.RESULT_OK && target != null) {
+            viewModel.setBiometricLockEnabled(target)
+        } else if (target != null) {
+            viewModel.showStatusMessage(
+                if (strings.isBn) "যাচাইকরণ সম্পন্ন হয়নি।" else "Verification did not complete."
+            )
+        }
+    }
 
     val googleDocsConsentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
-        signedInEmail = GoogleDocsSyncService.getSignedInEmail(context)
+        viewModel.refreshSignedInEmail()
         viewModel.onGoogleDocsConsentResult(
             context = context,
             intent = result.data,
@@ -170,17 +232,18 @@ fun SettingsScreen(
     val scopeConsentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        signedInEmail = GoogleDocsSyncService.getSignedInEmail(context)
+        viewModel.refreshSignedInEmail()
         viewModel.onGoogleSignInActivityResult(
             context = context,
             intent = result.data,
             action = pendingSyncAction,
             customDocIdInput = pendingCustomDocId,
+            resultCode = result.resultCode,
             onNeedsConsent = { intentSender, action, docId ->
-                pendingSyncAction = action
-                pendingCustomDocId = docId
-                googleDocsConsentLauncher.launch(
-                    IntentSenderRequest.Builder(intentSender).build()
+                viewModel.setPendingSyncTarget(action, docId)
+                googleDocsConsentLauncher.safeLaunch(
+                    input = IntentSenderRequest.Builder(intentSender).build(),
+                    onBeforeLaunch = { viewModel.suppressNextAutoLock() }
                 )
             },
             onNeedsSignInIntent = { _, _, _ -> }
@@ -190,47 +253,68 @@ fun SettingsScreen(
     val googleSignInLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        signedInEmail = GoogleDocsSyncService.getSignedInEmail(context)
+        viewModel.refreshSignedInEmail()
         viewModel.onGoogleSignInActivityResult(
             context = context,
             intent = result.data,
             action = pendingSyncAction,
             customDocIdInput = pendingCustomDocId,
+            resultCode = result.resultCode,
             onNeedsConsent = { intentSender, action, docId ->
-                pendingSyncAction = action
-                pendingCustomDocId = docId
-                googleDocsConsentLauncher.launch(
-                    IntentSenderRequest.Builder(intentSender).build()
+                viewModel.setPendingSyncTarget(action, docId)
+                googleDocsConsentLauncher.safeLaunch(
+                    input = IntentSenderRequest.Builder(intentSender).build(),
+                    onBeforeLaunch = { viewModel.suppressNextAutoLock() }
                 )
             },
             onNeedsSignInIntent = { recoverIntent, action, docId ->
-                pendingSyncAction = action
-                pendingCustomDocId = docId
-                scopeConsentLauncher.launch(recoverIntent)
+                viewModel.setPendingSyncTarget(action, docId)
+                scopeConsentLauncher.safeLaunch(
+                    input = recoverIntent,
+                    onBeforeLaunch = { viewModel.suppressNextAutoLock() }
+                )
             }
         )
+    }
+
+    val launchSyncAction: (GoogleDocsSyncAction, String?) -> Unit = { action, customInput ->
+        if (!isSyncingDocs) {
+            viewModel.performGoogleDocsSync(
+                context = context,
+                action = action,
+                customDocIdInput = customInput,
+                onNeedsConsent = { intentSender: IntentSender, act, docId ->
+                    viewModel.setPendingSyncTarget(act, docId)
+                    googleDocsConsentLauncher.safeLaunch(
+                        input = IntentSenderRequest.Builder(intentSender).build(),
+                        onBeforeLaunch = { viewModel.suppressNextAutoLock() },
+                        onUnavailable = {
+                            viewModel.showStatusMessage(
+                                if (strings.isBn) "Google অনুমতি স্ক্রিন খোলা যায়নি" else "Could not open Google consent prompt"
+                            )
+                        }
+                    )
+                },
+                onNeedsSignInIntent = { signInIntent, act, docId ->
+                    viewModel.setPendingSyncTarget(act, docId)
+                    googleSignInLauncher.safeLaunch(
+                        input = signInIntent,
+                        onBeforeLaunch = { viewModel.suppressNextAutoLock() },
+                        onUnavailable = {
+                            viewModel.showStatusMessage(
+                                if (strings.isBn) "Google লগইন স্ক্রিন খোলা যায়নি" else "Google Sign-In unavailable on this device"
+                            )
+                        }
+                    )
+                }
+            )
+        }
     }
 
     LaunchedEffect(pendingWelcomeRestore) {
         if (pendingWelcomeRestore) {
             viewModel.consumePendingWelcomeCloudRestore()
-            viewModel.performGoogleDocsSync(
-                context = context,
-                action = GoogleDocsSyncAction.AUTO_RESTORE,
-                customDocIdInput = null,
-                onNeedsConsent = { intentSender, action, docId ->
-                    pendingSyncAction = action
-                    pendingCustomDocId = docId
-                    googleDocsConsentLauncher.launch(
-                        IntentSenderRequest.Builder(intentSender).build()
-                    )
-                },
-                onNeedsSignInIntent = { signInIntent, action, docId ->
-                    pendingSyncAction = action
-                    pendingCustomDocId = docId
-                    googleSignInLauncher.launch(signInIntent)
-                }
-            )
+            launchSyncAction(GoogleDocsSyncAction.AUTO_RESTORE, null)
         }
     }
 
@@ -238,7 +322,7 @@ fun SettingsScreen(
         contract = ActivityResultContracts.CreateDocument("application/json")
     ) { uri: Uri? ->
         if (uri != null) {
-            viewModel.exportDatabaseToUri(context, uri)
+            viewModel.exportDatabaseToUri(uri)
         }
     }
 
@@ -246,7 +330,7 @@ fun SettingsScreen(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri != null) {
-            viewModel.importDatabaseFromUri(context, uri)
+            viewModel.importDatabaseFromUri(uri)
         }
     }
 
@@ -254,14 +338,36 @@ fun SettingsScreen(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri: Uri? ->
         if (uri != null) {
-            viewModel.updateOwnerProfilePhoto(context, uri)
+            viewModel.updateOwnerProfilePhoto(uri)
         }
     }
 
     val contactsPhotoScanPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted: Boolean ->
-        viewModel.scanExistingCustomersForContactPhotos(context, showBannerOnResult = true)
+        if (granted) {
+            viewModel.scanExistingCustomersForContactPhotos(showBannerOnResult = true)
+        } else {
+            viewModel.showStatusMessage(
+                if (strings.isBn) "⚠️ কন্টাক্ট ছবি স্ক্যান করতে Contacts অনুমতি প্রয়োজন"
+                else "⚠️ Contacts permission is required to scan contact photos"
+            )
+        }
+    }
+
+    val triggerContactPhotoScan = {
+        val hasPerm = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_CONTACTS
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasPerm) {
+            viewModel.scanExistingCustomersForContactPhotos(showBannerOnResult = true)
+        } else {
+            contactsPhotoScanPermissionLauncher.safeLaunch(
+                input = Manifest.permission.READ_CONTACTS,
+                onBeforeLaunch = { viewModel.suppressNextAutoLock() }
+            )
+        }
     }
 
     LazyColumn(
@@ -284,11 +390,221 @@ fun SettingsScreen(
             )
         }
 
-        // 0. Compact Expandable Google Docs & Sheets Cloud Sync Card
-        item(key = "google_docs_live_sync_card") {
-            val isDocConnected = settings.syncedGoogleDocId.isNotBlank()
-            val isSheetConnected = settings.syncedGoogleSheetId.isNotBlank()
+        // 00. 2-Way Party Sync (Free Cloudflare Workers + D1)
+        item(key = "party_sync_settings_card") {
+            LiquidGlassCard(
+                useDarkGlass = useDarkGlass,
+                accentTint = TallyEmeraldGreen,
+                cornerRadius = 22.dp,
+                testTag = "party_sync_settings_card",
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { showPartySyncSection = !showPartySyncSection }
+                            .padding(vertical = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Link,
+                                contentDescription = null,
+                                tint = TallyEmeraldGreen,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Column {
+                                Text(
+                                    text = if (strings.isBn) "২-ওয়ে পার্টি সিঙ্ক (ফ্রি ক্লাউড)" else "2-Way Party Sync (Free Cloud)",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = if (partySyncState.isSignedIn) {
+                                        "${partySyncState.email} • ${partySyncState.phone.ifBlank { if (strings.isBn) "নম্বর যোগ করুন" else "Add phone" }}"
+                                    } else {
+                                        if (strings.isBn) "লাইভ ওয়েব লিংক ও ২-ওয়ে সিঙ্ক (Google + WhatsApp)" else "Live web statement & 2-way sync (Google + WhatsApp)"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        Icon(
+                            imageVector = if (showPartySyncSection) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                            contentDescription = null
+                        )
+                    }
 
+                    AnimatedVisibility(visible = showPartySyncSection) {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            if (!partySyncState.isSignedIn) {
+                                SpringyLiquidButton(
+                                    onClick = onOpenPartySyncLogin,
+                                    accentColor = TallyEmeraldGreen,
+                                    secondaryColor = Color(0xFF059669),
+                                    modifier = Modifier.fillMaxWidth(),
+                                    testTag = "settings_party_sync_login_button"
+                                ) {
+                                    Icon(imageVector = Icons.Default.AccountCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = if (strings.isBn) "Google ও WhatsApp নম্বর দিয়ে চালু করুন" else "Sign in with Google + WhatsApp Number",
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            } else {
+                                OutlinedTextField(
+                                    value = partyPhoneInput,
+                                    onValueChange = { partyPhoneInput = it },
+                                    label = { Text(if (strings.isBn) "আপনার WhatsApp / ফোন নম্বর" else "Your WhatsApp / Phone Number") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(14.dp)
+                                )
+                                OutlinedTextField(
+                                    value = partyBizInput,
+                                    onValueChange = { partyBizInput = it },
+                                    label = { Text(if (strings.isBn) "দোকান বা আপনার নাম" else "Shop or Display Name") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(14.dp)
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    SpringyLiquidButton(
+                                        onClick = {
+                                            if (!partySyncState.isBusy) {
+                                                viewModel.updatePartySyncProfile(partyPhoneInput, partyBizInput)
+                                            }
+                                        },
+                                        accentColor = TallyCyanRefraction,
+                                        secondaryColor = Color(0xFF0077B6),
+                                        modifier = Modifier.weight(1f),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
+                                    ) {
+                                        Text(
+                                            text = if (strings.isBn) "প্রোফাইল সেভ" else "Save Profile",
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                    SpringyLiquidButton(
+                                        onClick = {
+                                            if (!partySyncState.isBusy) {
+                                                viewModel.pullPartySyncDelta(showBanner = true)
+                                            }
+                                        },
+                                        accentColor = TallyEmeraldGreen,
+                                        secondaryColor = Color(0xFF059669),
+                                        modifier = Modifier.weight(1f),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
+                                    ) {
+                                        Icon(imageVector = Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = if (strings.isBn) "সিঙ্ক করুন" else "Sync Now",
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    SpringyLiquidButton(
+                                        onClick = onOpenJoinByCode,
+                                        accentColor = TallyGoldAccent,
+                                        secondaryColor = Color(0xFFD97706),
+                                        modifier = Modifier.weight(1f),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
+                                    ) {
+                                        Icon(imageVector = Icons.Default.PersonAdd, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = if (strings.isBn) "কোড দিয়ে যুক্ত" else "Join by Code",
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                    SpringyLiquidButton(
+                                        onClick = { viewModel.signOutPartySync() },
+                                        accentColor = MaterialTheme.colorScheme.surfaceVariant,
+                                        secondaryColor = MaterialTheme.colorScheme.surfaceVariant,
+                                        modifier = Modifier.weight(1f),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
+                                    ) {
+                                        Text(
+                                            text = if (strings.isBn) "লগআউট" else "Sign Out",
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
+
+                                if (partySyncState.incomingRequests.isNotEmpty()) {
+                                    Text(
+                                        text = if (strings.isBn) "অপেক্ষমান খাতা রিকোয়েস্ট:" else "Pending Link Requests:",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = TallyGoldAccent,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    partySyncState.incomingRequests.forEach { req ->
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = "${req.ownerDisplayName} (${req.ownerPhone.ifBlank { "-" }})",
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                modifier = Modifier.weight(1f),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                SpringyLiquidButton(
+                                                    onClick = { viewModel.respondToIncomingLinkRequest(req.ledgerId, true) },
+                                                    accentColor = TallyEmeraldGreen,
+                                                    secondaryColor = Color(0xFF059669),
+                                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                                ) {
+                                                    Text(if (strings.isBn) "গ্রহণ" else "Accept", style = MaterialTheme.typography.labelMedium)
+                                                }
+                                                SpringyLiquidButton(
+                                                    onClick = { viewModel.respondToIncomingLinkRequest(req.ledgerId, false) },
+                                                    accentColor = TallyRubyRed,
+                                                    secondaryColor = Color(0xFFB71C1C),
+                                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                                ) {
+                                                    Text(if (strings.isBn) "না" else "Decline", style = MaterialTheme.typography.labelMedium)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 0. Expandable Google Docs & Sheets Cloud Sync Card
+        item(key = "google_docs_live_sync_card") {
             LiquidGlassCard(
                 useDarkGlass = useDarkGlass,
                 accentTint = TallyCyanRefraction,
@@ -302,7 +618,6 @@ fun SettingsScreen(
                         .padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    // Compact Top Header + Auto-Sync Switch
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -316,16 +631,12 @@ fun SettingsScreen(
                             Icon(
                                 imageVector = Icons.Default.CloudSync,
                                 contentDescription = null,
-                                tint = TallyCyanRefraction,
+                                tint = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.size(20.dp)
                             )
                             Column {
                                 Text(
-                                    text = if (strings.isBn) {
-                                        "Google ক্লাউড সিঙ্ক"
-                                    } else {
-                                        "Google Cloud Sync"
-                                    },
+                                    text = if (strings.isBn) "Google ক্লাউড সিঙ্ক" else "Google Cloud Sync",
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.Bold
                                 )
@@ -349,7 +660,7 @@ fun SettingsScreen(
                                 CircularProgressIndicator(
                                     modifier = Modifier.size(20.dp),
                                     strokeWidth = 2.dp,
-                                    color = TallyCyanRefraction
+                                    color = MaterialTheme.colorScheme.primary
                                 )
                             }
                             Switch(
@@ -364,11 +675,11 @@ fun SettingsScreen(
                         }
                     }
 
-                    // Offline Mode / Pending Cloud Sync pill inside Settings when sync fails or offline
                     AnimatedVisibility(visible = uiState.isOfflineMode) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .defaultMinSize(minHeight = 48.dp)
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(TallyGoldAccent.copy(alpha = 0.14f))
                                 .border(1.dp, TallyGoldAccent.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
@@ -391,11 +702,7 @@ fun SettingsScreen(
                                 )
                                 Column {
                                     Text(
-                                        text = if (strings.isBn) {
-                                            "অফলাইন মোড চালু"
-                                        } else {
-                                            "Offline Mode Active"
-                                        },
+                                        text = if (strings.isBn) "অফলাইন মোড চালু" else "Offline Mode Active",
                                         style = MaterialTheme.typography.labelLarge,
                                         color = TallyGoldAccent,
                                         fontWeight = FontWeight.Bold
@@ -424,478 +731,99 @@ fun SettingsScreen(
                         }
                     }
 
-                    // 1. Compact Clickable Google Docs Row
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(
-                                if (isDocConnected) {
-                                    TallyEmeraldGreen.copy(alpha = 0.10f)
-                                } else {
-                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                    // Google Docs expandable section
+                    CloudTargetExpandableCard(
+                        title = "Google Docs",
+                        icon = Icons.Default.Description,
+                        iconTint = if (isDocConnected) TallyEmeraldGreen else MaterialTheme.colorScheme.primary,
+                        isConnected = isDocConnected,
+                        connectedId = settings.syncedGoogleDocId,
+                        lastSyncedAtMillis = settings.lastSyncedAtMillis,
+                        expanded = showDocsSection,
+                        onToggleExpand = { showDocsSection = !showDocsSection },
+                        toggleTestTag = "toggle_google_docs_section",
+                        openButtonTestTag = "open_synced_google_doc_button",
+                        openContentDesc = if (strings.isBn) "ডক খুলুন" else "Open Doc",
+                        onOpenExternal = {
+                            val encodedId = Uri.encode(settings.syncedGoogleDocId)
+                            IntentHelpers.safeLaunchUrl(
+                                context = context,
+                                url = "https://docs.google.com/document/d/$encodedId/edit",
+                                onUnavailable = {
+                                    viewModel.showStatusMessage(
+                                        if (strings.isBn) "ব্রাউজার বা Docs অ্যাপ পাওয়া যায়নি" else "No browser or Docs app available"
+                                    )
                                 }
                             )
-                            .border(
-                                1.dp,
-                                if (isDocConnected) {
-                                    TallyEmeraldGreen.copy(alpha = 0.4f)
-                                } else {
-                                    MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
-                                },
-                                RoundedCornerShape(14.dp)
-                            )
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { showDocsSection = !showDocsSection }
-                                .padding(horizontal = 12.dp, vertical = 10.dp)
-                                .testTag("toggle_google_docs_section"),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Description,
-                                    contentDescription = null,
-                                    tint = if (isDocConnected) TallyEmeraldGreen else TallyCyanRefraction,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Text(
-                                    text = "Google Docs",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.Bold
-                                )
-                                if (isDocConnected) {
-                                    Text(
-                                        text = if (strings.isBn) "✅ যুক্ত" else "✅ Connected",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = TallyEmeraldGreen,
-                                        fontWeight = FontWeight.Bold
+                        },
+                        inputValue = customDocInput,
+                        onInputChange = { customDocInput = it },
+                        inputLabel = if (strings.isBn) {
+                            "Google Doc লিংক বা ID (নতুন তৈরির জন্য খালি রাখুন)"
+                        } else {
+                            "Google Doc URL or ID (Leave blank for new)"
+                        },
+                        inputTestTag = "google_doc_id_input",
+                        pushLabel = if (strings.isBn) "Docs সিঙ্ক" else "Sync Docs",
+                        pushTestTag = "push_google_docs_sync_button",
+                        pushColor = TallyCyanRefraction,
+                        pushSecondaryColor = Color(0xFF0077B6),
+                        onPushClick = { launchSyncAction(GoogleDocsSyncAction.PUSH_TO_DOCS, customDocInput) },
+                        pullLabel = if (strings.isBn) "ডক রিস্টোর" else "Restore Doc",
+                        pullTestTag = "pull_google_docs_sync_button",
+                        pullColor = TallyEmeraldGreen,
+                        pullSecondaryColor = Color(0xFF059669),
+                        onPullClick = { pendingDestructiveRestore = DestructiveRestoreAction.PULL_DOCS },
+                        strings = strings
+                    )
+
+                    // Google Sheets expandable section
+                    CloudTargetExpandableCard(
+                        title = "Google Sheets",
+                        icon = Icons.Default.TableChart,
+                        iconTint = TallyEmeraldGreen,
+                        isConnected = isSheetConnected,
+                        connectedId = settings.syncedGoogleSheetId,
+                        lastSyncedAtMillis = settings.lastSheetSyncedAtMillis,
+                        expanded = showSheetsSection,
+                        onToggleExpand = { showSheetsSection = !showSheetsSection },
+                        toggleTestTag = "toggle_google_sheets_section",
+                        openButtonTestTag = "open_synced_google_sheet_button",
+                        openContentDesc = if (strings.isBn) "শিট খুলুন" else "Open Sheet",
+                        onOpenExternal = {
+                            val encodedId = Uri.encode(settings.syncedGoogleSheetId)
+                            IntentHelpers.safeLaunchUrl(
+                                context = context,
+                                url = "https://docs.google.com/spreadsheets/d/$encodedId/edit",
+                                onUnavailable = {
+                                    viewModel.showStatusMessage(
+                                        if (strings.isBn) "ব্রাউজার বা Sheets অ্যাপ পাওয়া যায়নি" else "No browser or Sheets app available"
                                     )
-                                }
-                            }
-
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                if (isDocConnected) {
-                                    IconButton(
-                                        onClick = {
-                                            try {
-                                                val docUrl = "https://docs.google.com/document/d/${settings.syncedGoogleDocId}/edit"
-                                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(docUrl)))
-                                            } catch (_: Exception) {
-                                            }
-                                        },
-                                        modifier = Modifier
-                                            .size(30.dp)
-                                            .clip(CircleShape)
-                                            .background(TallyEmeraldGreen.copy(alpha = 0.18f))
-                                            .testTag("open_synced_google_doc_button")
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.AutoMirrored.Filled.OpenInNew,
-                                            contentDescription = if (strings.isBn) "ডক খুলুন" else "Open Doc",
-                                            tint = TallyEmeraldGreen,
-                                            modifier = Modifier.size(15.dp)
-                                        )
-                                    }
-                                }
-                                Icon(
-                                    imageVector = if (showDocsSection) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-                        }
-
-                        AnimatedVisibility(
-                            visible = showDocsSection,
-                            enter = fadeIn() + expandVertically(),
-                            exit = fadeOut() + shrinkVertically()
-                        ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                if (isDocConnected) {
-                                    val timeStr = if (settings.lastSyncedAtMillis > 0L) {
-                                        " • " + LocalizationProvider.formatTimestamp(
-                                            settings.lastSyncedAtMillis,
-                                            strings.isBn
-                                        )
-                                    } else {
-                                        ""
-                                    }
-                                    Text(
-                                        text = "ID: ${settings.syncedGoogleDocId}$timeStr",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-
-                                OutlinedTextField(
-                                    value = customDocInput,
-                                    onValueChange = { customDocInput = it },
-                                    label = {
-                                        Text(
-                                            if (strings.isBn) {
-                                                "Google Doc লিংক বা ID (নতুন তৈরির জন্য খালি রাখুন)"
-                                            } else {
-                                                "Google Doc URL or ID (Leave blank for new)"
-                                            }
-                                        )
-                                    },
-                                    singleLine = true,
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .testTag("google_doc_id_input"),
-                                    colors = OutlinedTextFieldDefaults.colors(
-                                        focusedBorderColor = TallyCyanRefraction,
-                                        unfocusedBorderColor = MaterialTheme.colorScheme.outline
-                                    )
-                                )
-
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    SpringyLiquidButton(
-                                        onClick = {
-                                            if (!isSyncingDocs) {
-                                                viewModel.performGoogleDocsSync(
-                                                    context = context,
-                                                    action = GoogleDocsSyncAction.PUSH_TO_DOCS,
-                                                    customDocIdInput = customDocInput,
-                                                    onNeedsConsent = { intentSender, action, docId ->
-                                                        pendingSyncAction = action
-                                                        pendingCustomDocId = docId
-                                                        googleDocsConsentLauncher.launch(
-                                                            IntentSenderRequest.Builder(intentSender).build()
-                                                        )
-                                                    },
-                                                    onNeedsSignInIntent = { signInIntent, action, docId ->
-                                                        pendingSyncAction = action
-                                                        pendingCustomDocId = docId
-                                                        googleSignInLauncher.launch(signInIntent)
-                                                    }
-                                                )
-                                            }
-                                        },
-                                        accentColor = TallyCyanRefraction,
-                                        secondaryColor = Color(0xFF0077B6),
-                                        modifier = Modifier.weight(1f),
-                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                                        testTag = "push_google_docs_sync_button"
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.Sync,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text(
-                                            text = if (strings.isBn) "Docs সিঙ্ক" else "Sync Docs",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    }
-
-                                    SpringyLiquidButton(
-                                        onClick = {
-                                            if (!isSyncingDocs) {
-                                                viewModel.performGoogleDocsSync(
-                                                    context = context,
-                                                    action = GoogleDocsSyncAction.PULL_FROM_DOCS,
-                                                    customDocIdInput = customDocInput,
-                                                    onNeedsConsent = { intentSender, action, docId ->
-                                                        pendingSyncAction = action
-                                                        pendingCustomDocId = docId
-                                                        googleDocsConsentLauncher.launch(
-                                                            IntentSenderRequest.Builder(intentSender).build()
-                                                        )
-                                                    },
-                                                    onNeedsSignInIntent = { signInIntent, action, docId ->
-                                                        pendingSyncAction = action
-                                                        pendingCustomDocId = docId
-                                                        googleSignInLauncher.launch(signInIntent)
-                                                    }
-                                                )
-                                            }
-                                        },
-                                        accentColor = TallyEmeraldGreen,
-                                        secondaryColor = Color(0xFF007E33),
-                                        modifier = Modifier.weight(1f),
-                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                                        testTag = "pull_google_docs_sync_button"
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.CloudSync,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text(
-                                            text = if (strings.isBn) "ডক রিস্টোর" else "Restore Doc",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // 2. Compact Clickable Google Sheets Row
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(
-                                if (isSheetConnected) {
-                                    TallyEmeraldGreen.copy(alpha = 0.10f)
-                                } else {
-                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
                                 }
                             )
-                            .border(
-                                1.dp,
-                                if (isSheetConnected) {
-                                    TallyEmeraldGreen.copy(alpha = 0.4f)
-                                } else {
-                                    MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
-                                },
-                                RoundedCornerShape(14.dp)
-                            )
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { showSheetsSection = !showSheetsSection }
-                                .padding(horizontal = 12.dp, vertical = 10.dp)
-                                .testTag("toggle_google_sheets_section"),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.TableChart,
-                                    contentDescription = null,
-                                    tint = TallyEmeraldGreen,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Text(
-                                    text = "Google Sheets",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.Bold
-                                )
-                                if (isSheetConnected) {
-                                    Text(
-                                        text = if (strings.isBn) "✅ যুক্ত" else "✅ Connected",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = TallyEmeraldGreen,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-                            }
+                        },
+                        inputValue = customSheetInput,
+                        onInputChange = { customSheetInput = it },
+                        inputLabel = if (strings.isBn) {
+                            "Google Sheet লিংক বা ID (নতুন তৈরির জন্য খালি রাখুন)"
+                        } else {
+                            "Google Sheet URL or ID (Leave blank for new)"
+                        },
+                        inputTestTag = "google_sheet_id_input",
+                        pushLabel = if (strings.isBn) "Sheets সিঙ্ক" else "Sync Sheets",
+                        pushTestTag = "push_google_sheets_sync_button",
+                        pushColor = TallyEmeraldGreen,
+                        pushSecondaryColor = Color(0xFF059669),
+                        onPushClick = { launchSyncAction(GoogleDocsSyncAction.PUSH_TO_SHEETS, customSheetInput) },
+                        pullLabel = if (strings.isBn) "শিট রিস্টোর" else "Restore Sheet",
+                        pullTestTag = "pull_google_sheets_sync_button",
+                        pullColor = TallyCyanRefraction,
+                        pullSecondaryColor = Color(0xFF0077B6),
+                        onPullClick = { pendingDestructiveRestore = DestructiveRestoreAction.PULL_SHEETS },
+                        strings = strings
+                    )
 
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                if (isSheetConnected) {
-                                    IconButton(
-                                        onClick = {
-                                            try {
-                                                val sheetUrl = "https://docs.google.com/spreadsheets/d/${settings.syncedGoogleSheetId}/edit"
-                                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(sheetUrl)))
-                                            } catch (_: Exception) {
-                                            }
-                                        },
-                                        modifier = Modifier
-                                            .size(30.dp)
-                                            .clip(CircleShape)
-                                            .background(TallyEmeraldGreen.copy(alpha = 0.18f))
-                                            .testTag("open_synced_google_sheet_button")
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.AutoMirrored.Filled.OpenInNew,
-                                            contentDescription = if (strings.isBn) "শিট খুলুন" else "Open Sheet",
-                                            tint = TallyEmeraldGreen,
-                                            modifier = Modifier.size(15.dp)
-                                        )
-                                    }
-                                }
-                                Icon(
-                                    imageVector = if (showSheetsSection) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-                        }
-
-                        AnimatedVisibility(
-                            visible = showSheetsSection,
-                            enter = fadeIn() + expandVertically(),
-                            exit = fadeOut() + shrinkVertically()
-                        ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                if (isSheetConnected) {
-                                    val timeStr = if (settings.lastSheetSyncedAtMillis > 0L) {
-                                        " • " + LocalizationProvider.formatTimestamp(
-                                            settings.lastSheetSyncedAtMillis,
-                                            strings.isBn
-                                        )
-                                    } else {
-                                        ""
-                                    }
-                                    Text(
-                                        text = "ID: ${settings.syncedGoogleSheetId}$timeStr",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-
-                                OutlinedTextField(
-                                    value = customSheetInput,
-                                    onValueChange = { customSheetInput = it },
-                                    label = {
-                                        Text(
-                                            if (strings.isBn) {
-                                                "Google Sheet লিংক বা ID (নতুন তৈরির জন্য খালি রাখুন)"
-                                            } else {
-                                                "Google Sheet URL or ID (Leave blank for new)"
-                                            }
-                                        )
-                                    },
-                                    singleLine = true,
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .testTag("google_sheet_id_input"),
-                                    colors = OutlinedTextFieldDefaults.colors(
-                                        focusedBorderColor = TallyEmeraldGreen,
-                                        unfocusedBorderColor = MaterialTheme.colorScheme.outline
-                                    )
-                                )
-
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    SpringyLiquidButton(
-                                        onClick = {
-                                            if (!isSyncingDocs) {
-                                                viewModel.performGoogleDocsSync(
-                                                    context = context,
-                                                    action = GoogleDocsSyncAction.PUSH_TO_SHEETS,
-                                                    customDocIdInput = customSheetInput,
-                                                    onNeedsConsent = { intentSender, action, sheetId ->
-                                                        pendingSyncAction = action
-                                                        pendingCustomDocId = sheetId
-                                                        googleDocsConsentLauncher.launch(
-                                                            IntentSenderRequest.Builder(intentSender).build()
-                                                        )
-                                                    },
-                                                    onNeedsSignInIntent = { signInIntent, action, sheetId ->
-                                                        pendingSyncAction = action
-                                                        pendingCustomDocId = sheetId
-                                                        googleSignInLauncher.launch(signInIntent)
-                                                    }
-                                                )
-                                            }
-                                        },
-                                        accentColor = TallyEmeraldGreen,
-                                        secondaryColor = Color(0xFF007E33),
-                                        modifier = Modifier.weight(1f),
-                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                                        testTag = "push_google_sheets_sync_button"
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.TableChart,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text(
-                                            text = if (strings.isBn) "Sheets সিঙ্ক" else "Sync Sheets",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    }
-
-                                    SpringyLiquidButton(
-                                        onClick = {
-                                            if (!isSyncingDocs) {
-                                                viewModel.performGoogleDocsSync(
-                                                    context = context,
-                                                    action = GoogleDocsSyncAction.PULL_FROM_SHEETS,
-                                                    customDocIdInput = customSheetInput,
-                                                    onNeedsConsent = { intentSender, action, sheetId ->
-                                                        pendingSyncAction = action
-                                                        pendingCustomDocId = sheetId
-                                                        googleDocsConsentLauncher.launch(
-                                                            IntentSenderRequest.Builder(intentSender).build()
-                                                        )
-                                                    },
-                                                    onNeedsSignInIntent = { signInIntent, action, sheetId ->
-                                                        pendingSyncAction = action
-                                                        pendingCustomDocId = sheetId
-                                                        googleSignInLauncher.launch(signInIntent)
-                                                    }
-                                                )
-                                            }
-                                        },
-                                        accentColor = TallyCyanRefraction,
-                                        secondaryColor = Color(0xFF0077B6),
-                                        modifier = Modifier.weight(1f),
-                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                                        testTag = "pull_google_sheets_sync_button"
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.CloudSync,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text(
-                                            text = if (strings.isBn) "শিট রিস্টোর" else "Restore Sheet",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // 3. Dedicated Account Status Banner + Equal-Height Action Buttons
-                    val isSignedIn = !signedInEmail.isNullOrBlank()
+                    // Account Status Banner
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -946,7 +874,7 @@ fun SettingsScreen(
                                             imageVector = Icons.Default.AccountCircle,
                                             contentDescription = null,
                                             modifier = Modifier.size(20.dp),
-                                            tint = if (isSignedIn) TallyEmeraldGreen else TallyCyanRefraction
+                                            tint = if (isSignedIn) TallyEmeraldGreen else MaterialTheme.colorScheme.primary
                                         )
                                     }
                                 }
@@ -980,7 +908,6 @@ fun SettingsScreen(
                                 }
                             }
 
-                            // Switch / Connect button
                             SpringyLiquidButton(
                                 onClick = {
                                     if (!isSyncingDocs) {
@@ -989,15 +916,22 @@ fun SettingsScreen(
                                             action = GoogleDocsSyncAction.SIGN_IN_ONLY,
                                             customDocIdInput = null,
                                             onLaunchSignInIntent = { signInIntent, action, docId ->
-                                                pendingSyncAction = action
-                                                pendingCustomDocId = docId
-                                                googleSignInLauncher.launch(signInIntent)
+                                                viewModel.setPendingSyncTarget(action, docId)
+                                                googleSignInLauncher.safeLaunch(
+                                                    input = signInIntent,
+                                                    onBeforeLaunch = { viewModel.suppressNextAutoLock() },
+                                                    onUnavailable = {
+                                                        viewModel.showStatusMessage(
+                                                            if (strings.isBn) "Google লগইন স্ক্রিন খোলা যায়নি" else "Google Sign-In unavailable"
+                                                        )
+                                                    }
+                                                )
                                             }
                                         )
                                     }
                                 },
                                 accentColor = if (isSignedIn) TallyEmeraldGreen else TallyCyanRefraction,
-                                secondaryColor = if (isSignedIn) Color(0xFF007E33) else Color(0xFF0077B6),
+                                secondaryColor = if (isSignedIn) Color(0xFF059669) else Color(0xFF0077B6),
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                                 testTag = "switch_google_account_button"
                             ) {
@@ -1008,29 +942,12 @@ fun SettingsScreen(
                                         if (strings.isBn) "লগইন" else "Sign In"
                                     },
                                     style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color.White
+                                    fontWeight = FontWeight.Bold
                                 )
                             }
                         }
                     }
 
-                    val show403HelpControl = shouldShowAccess403Help(
-                        isSignedIn = isSignedIn,
-                        isDocConnected = isDocConnected,
-                        isSheetConnected = isSheetConnected,
-                        lastSyncedAtMillis = settings.lastSyncedAtMillis,
-                        lastSheetSyncedAtMillis = settings.lastSheetSyncedAtMillis,
-                        lastSyncError = settings.lastSyncError,
-                        isSyncFailedOfflineMode = uiState.isSyncFailedOfflineMode
-                    )
-                    LaunchedEffect(show403HelpControl) {
-                        if (!show403HelpControl && showAccessErrorHelp) {
-                            showAccessErrorHelp = false
-                        }
-                    }
-
-                    // Equal-Height Action Buttons Row (Auto Restore & conditional 403 Fix)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -1039,27 +956,7 @@ fun SettingsScreen(
                         LiquidFilterChip(
                             label = if (strings.isBn) "অটো রিস্টোর" else "Auto Restore",
                             selected = false,
-                            onClick = {
-                                if (!isSyncingDocs) {
-                                    viewModel.performGoogleDocsSync(
-                                        context = context,
-                                        action = GoogleDocsSyncAction.AUTO_RESTORE,
-                                        customDocIdInput = null,
-                                        onNeedsConsent = { intentSender, action, docId ->
-                                            pendingSyncAction = action
-                                            pendingCustomDocId = docId
-                                            googleDocsConsentLauncher.launch(
-                                                IntentSenderRequest.Builder(intentSender).build()
-                                            )
-                                        },
-                                        onNeedsSignInIntent = { signInIntent, action, docId ->
-                                            pendingSyncAction = action
-                                            pendingCustomDocId = docId
-                                            googleSignInLauncher.launch(signInIntent)
-                                        }
-                                    )
-                                }
-                            },
+                            onClick = { pendingDestructiveRestore = DestructiveRestoreAction.AUTO_RESTORE },
                             useDarkGlass = useDarkGlass,
                             accentColor = TallyEmeraldGreen,
                             leadingIcon = {
@@ -1070,9 +967,7 @@ fun SettingsScreen(
                                     tint = TallyEmeraldGreen
                                 )
                             },
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(44.dp),
+                            modifier = Modifier.weight(1f),
                             testTag = "auto_cloud_restore_button"
                         )
 
@@ -1087,13 +982,10 @@ fun SettingsScreen(
                                     Icon(
                                         imageVector = Icons.Default.HelpOutline,
                                         contentDescription = null,
-                                        modifier = Modifier.size(16.dp),
-                                        tint = if (showAccessErrorHelp) Color.White else TallyGoldAccent
+                                        modifier = Modifier.size(16.dp)
                                     )
                                 },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(44.dp),
+                                modifier = Modifier.weight(1f),
                                 testTag = "toggle_403_help_chip"
                             )
                         }
@@ -1108,9 +1000,9 @@ fun SettingsScreen(
                             if (strings.isBn) "[এখানে আপনার জিমেইল লিখুন]" else "[Enter your Gmail here]"
                         }
                         val automatedDraftMessage = if (strings.isBn) {
-                            "হ্যালো @RomanZayn,\nআমি TK Pro অ্যাপে Google Docs লাইভ সিঙ্ক ব্যবহার করতে চাই কিন্তু Error 403 (access_denied) দেখাচ্ছে।\nঅনুগ্রহ করে আমার জিমেইল অ্যাকাউন্টে অ্যাক্সেস দিন:\n📧 ইমেইল: $effectiveEmail"
+                            "হ্যালো ডেভেলপার,\nআমি TK Pro অ্যাপে Google Docs লাইভ সিঙ্ক ব্যবহার করতে চাই কিন্তু Error 403 (access_denied) দেখাচ্ছে।\nঅনুগ্রহ করে আমার জিমেইল অ্যাকাউন্টে অ্যাক্সেস দিন:\n📧 ইমেইল: $effectiveEmail"
                         } else {
-                            "Hello @RomanZayn,\nI would like to use Google Docs Live Sync in TK Pro, but I am getting Error 403 (access_denied).\nPlease grant access to my Gmail account:\n📧 Email: $effectiveEmail"
+                            "Hello,\nI would like to use Google Docs Live Sync in TK Pro, but I am getting Error 403 (access_denied).\nPlease grant access to my Gmail account:\n📧 Email: $effectiveEmail"
                         }
 
                         Column(
@@ -1125,10 +1017,10 @@ fun SettingsScreen(
                             Text(
                                 text = if (strings.isBn) {
                                     "কেন অ্যাক্সেস ব্লক দেখায়?\n" +
-                                        "নিরাপত্তার জন্য শুধুমাত্র অনুমোদিত জিমেইল অ্যাকাউন্টগুলো Google Docs সিঙ্ক ব্যবহার করতে পারে। অ্যাক্সেস পেতে নিচে আপনার জিমেইল লিখুন এবং নিচের বাটনে ট্যাপ করে সরাসরি @RomanZayn-কে WhatsApp মেসেজ পাঠান।"
+                                        "নিরাপত্তার জন্য শুধুমাত্র অনুমোদিত জিমেইল অ্যাকাউন্টগুলো Google Docs সিঙ্ক ব্যবহার করতে পারে। নিচে আপনার জিমেইল লিখে অনুরোধ মেসেজটি শেয়ার বা কপি করে পাঠান।"
                                 } else {
                                     "How to fix Error 403 (Access blocked):\n" +
-                                        "Google Docs sync requires developer approval for your Gmail account. Enter your Gmail below and tap the button to open @RomanZayn's chat on WhatsApp with the automated request message."
+                                        "Google Cloud sync requires developer approval for your Gmail account while in testing mode. Enter your Gmail below and share or copy the request message."
                                 },
                                 style = MaterialTheme.typography.bodyMedium
                             )
@@ -1170,13 +1062,9 @@ fun SettingsScreen(
                             ) {
                                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                     Text(
-                                        text = if (strings.isBn) {
-                                            "অটোমেটিক ড্রাফট মেসেজ (@RomanZayn):"
-                                        } else {
-                                            "Automated WhatsApp Draft (@RomanZayn):"
-                                        },
+                                        text = if (strings.isBn) "অ্যাক্সেস রিকোয়েস্ট ড্রাফট:" else "Access Request Draft:",
                                         style = MaterialTheme.typography.labelMedium,
-                                        color = TallyCyanRefraction,
+                                        color = MaterialTheme.colorScheme.primary,
                                         fontWeight = FontWeight.Bold
                                     )
                                     Text(
@@ -1193,42 +1081,20 @@ fun SettingsScreen(
                             ) {
                                 SpringyLiquidButton(
                                     onClick = {
-                                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                        clipboard?.setPrimaryClip(
-                                            ClipData.newPlainText("TK Pro Access Request", automatedDraftMessage)
+                                        IntentHelpers.safeLaunchShareText(
+                                            context = context,
+                                            text = automatedDraftMessage,
+                                            chooserTitle = if (strings.isBn) "অনুরোধ পাঠান" else "Share Access Request",
+                                            onUnavailable = {
+                                                viewModel.showStatusMessage(
+                                                    if (strings.isBn) "শেয়ার অ্যাপ পাওয়া যায়নি" else "No sharing app available"
+                                                )
+                                            }
                                         )
-
-                                        val encodedText = Uri.encode(automatedDraftMessage)
-                                        val directUserUri = Uri.parse("https://wa.me/RomanZayn?text=$encodedText")
-                                        var launched = false
-
-                                        for (pkg in listOf("com.whatsapp", "com.whatsapp.w4b")) {
-                                            if (!launched) {
-                                                try {
-                                                    val pkgIntent = Intent(Intent.ACTION_VIEW, directUserUri).apply {
-                                                        setPackage(pkg)
-                                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                                    }
-                                                    context.startActivity(pkgIntent)
-                                                    launched = true
-                                                } catch (_: Exception) {
-                                                }
-                                            }
-                                        }
-
-                                        if (!launched) {
-                                            try {
-                                                val universalIntent = Intent(Intent.ACTION_VIEW, directUserUri).apply {
-                                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                                }
-                                                context.startActivity(universalIntent)
-                                            } catch (_: Exception) {
-                                            }
-                                        }
                                     },
                                     accentColor = TallyEmeraldGreen,
-                                    secondaryColor = Color(0xFF007E33),
-                                    modifier = Modifier.weight(1.5f),
+                                    secondaryColor = Color(0xFF059669),
+                                    modifier = Modifier.weight(1.3f),
                                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                                     testTag = "send_whatsapp_access_request_button"
                                 ) {
@@ -1239,11 +1105,7 @@ fun SettingsScreen(
                                     )
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text(
-                                        text = if (strings.isBn) {
-                                            "WhatsApp করুন (@RomanZayn)"
-                                        } else {
-                                            "WhatsApp @RomanZayn"
-                                        },
+                                        text = if (strings.isBn) "শেয়ার করুন" else "Share Request",
                                         style = MaterialTheme.typography.bodyMedium,
                                         fontWeight = FontWeight.Bold
                                     )
@@ -1258,11 +1120,7 @@ fun SettingsScreen(
                                             ClipData.newPlainText("TK Pro Access Request", automatedDraftMessage)
                                         )
                                         viewModel.showStatusMessage(
-                                            if (strings.isBn) {
-                                                "✅ ড্রাফট মেসেজ কপি হয়েছে (@RomanZayn-কে পাঠান)"
-                                            } else {
-                                                "✅ Draft message copied for @RomanZayn"
-                                            }
+                                            if (strings.isBn) "✅ ড্রাফট মেসেজ কপি হয়েছে" else "✅ Draft message copied"
                                         )
                                     },
                                     useDarkGlass = useDarkGlass,
@@ -1272,7 +1130,7 @@ fun SettingsScreen(
                                             imageVector = Icons.Default.ContentCopy,
                                             contentDescription = null,
                                             modifier = Modifier.size(14.dp),
-                                            tint = TallyCyanRefraction
+                                            tint = MaterialTheme.colorScheme.primary
                                         )
                                     },
                                     modifier = Modifier.weight(1f),
@@ -1285,7 +1143,7 @@ fun SettingsScreen(
             }
         }
 
-        // 1. Language Toggle (বাংলা Default vs English) & Theme Mode
+        // 1. Language & Theme Mode
         item(key = "language_and_theme_card") {
             LiquidGlassCard(
                 useDarkGlass = useDarkGlass,
@@ -1306,7 +1164,7 @@ fun SettingsScreen(
                         Icon(
                             imageVector = Icons.Default.Language,
                             contentDescription = null,
-                            tint = TallyCyanRefraction
+                            tint = MaterialTheme.colorScheme.primary
                         )
                         Text(
                             text = strings.languageSectionTitle,
@@ -1320,8 +1178,8 @@ fun SettingsScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         LiquidFilterChip(
-                            label = "বাংলা (Default)",
-                            selected = settings.language == "BN",
+                            label = "বাংলা",
+                            selected = !settings.language.equals("EN", ignoreCase = true),
                             onClick = { viewModel.setLanguage("BN") },
                             useDarkGlass = useDarkGlass,
                             accentColor = TallyEmeraldGreen,
@@ -1330,7 +1188,7 @@ fun SettingsScreen(
                         )
                         LiquidFilterChip(
                             label = "English",
-                            selected = settings.language == "EN",
+                            selected = settings.language.equals("EN", ignoreCase = true),
                             onClick = { viewModel.setLanguage("EN") },
                             useDarkGlass = useDarkGlass,
                             accentColor = TallyCyanRefraction,
@@ -1386,16 +1244,8 @@ fun SettingsScreen(
             }
         }
 
-        // 1.5 Biometric Login & App Lock Card
+        // 1.5 Biometric Login & App Lock Card (requires authentication for BOTH enable and disable)
         item(key = "biometric_login_card") {
-            val biometricCredentialLauncher = rememberLauncherForActivityResult(
-                contract = ActivityResultContracts.StartActivityForResult()
-            ) { result ->
-                if (result.resultCode == Activity.RESULT_OK) {
-                    viewModel.setBiometricLockEnabled(true)
-                }
-            }
-
             LiquidGlassCard(
                 useDarkGlass = useDarkGlass,
                 accentTint = TallyCyanRefraction,
@@ -1430,25 +1280,21 @@ fun SettingsScreen(
                                 Icon(
                                     imageVector = Icons.Default.Fingerprint,
                                     contentDescription = null,
-                                    tint = TallyCyanRefraction,
+                                    tint = MaterialTheme.colorScheme.primary,
                                     modifier = Modifier.size(24.dp)
                                 )
                             }
                             Column {
                                 Text(
-                                    text = if (strings.isBn) {
-                                        "বায়োমেট্রিক ও অ্যাপ লক"
-                                    } else {
-                                        "Biometric Login & App Lock"
-                                    },
+                                    text = if (strings.isBn) "বায়োমেট্রিক ও অ্যাপ লক" else "Biometric Login & App Lock",
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.Bold
                                 )
                                 Text(
                                     text = if (strings.isBn) {
-                                        "ফিঙ্গারপ্রিন্ট, ফেস আনলক বা ফোনের পিন দিয়ে হিসাব নিরাপদ রাখুন"
+                                        "ফিঙ্গারপ্রিন্ট বা ফোনের স্ক্রিন লক পিন দিয়ে হিসাব নিরাপদ রাখুন"
                                     } else {
-                                        "Protect your ledger with Fingerprint, Face Unlock, or device PIN"
+                                        "Protect your ledger with Fingerprint or device screen lock PIN"
                                     },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1459,12 +1305,15 @@ fun SettingsScreen(
                         Switch(
                             checked = settings.biometricLockEnabled,
                             onCheckedChange = { shouldEnable ->
-                                if (shouldEnable) {
+                                if (!shouldEnable && !BiometricAuthHelper.isDeviceSecureOrBiometricAvailable(context)) {
+                                    // If user previously enabled lock and later removed OS screen lock, allow disabling safely
+                                    viewModel.setBiometricLockEnabled(false)
+                                } else {
                                     BiometricAuthHelper.authenticate(
                                         context = context,
                                         isBn = strings.isBn,
                                         onSuccess = {
-                                            viewModel.setBiometricLockEnabled(true)
+                                            viewModel.setBiometricLockEnabled(shouldEnable)
                                         },
                                         onError = { err ->
                                             if (err.isNotBlank()) {
@@ -1472,11 +1321,19 @@ fun SettingsScreen(
                                             }
                                         },
                                         onLaunchKeyguardCredentialIntent = { intent ->
-                                            biometricCredentialLauncher.launch(intent)
+                                            pendingBiometricTarget = shouldEnable
+                                            biometricCredentialLauncher.safeLaunch(
+                                                input = intent,
+                                                onBeforeLaunch = { viewModel.suppressNextAutoLock() },
+                                                onUnavailable = {
+                                                    pendingBiometricTarget = null
+                                                    viewModel.showStatusMessage(
+                                                        if (strings.isBn) "ডিভাইস লক যাচাই করা যায়নি" else "Credential prompt unavailable"
+                                                    )
+                                                }
+                                            )
                                         }
                                     )
-                                } else {
-                                    viewModel.setBiometricLockEnabled(false)
                                 }
                             },
                             colors = SwitchDefaults.colors(
@@ -1495,9 +1352,9 @@ fun SettingsScreen(
                         ) {
                             Text(
                                 text = if (strings.isBn) {
-                                    "✅ অ্যাপ চালুর সময় বায়োমেট্রিক লগইন সক্রিয় আছে"
+                                    "✅ অ্যাপ চালুর সময় ও ব্যাকগ্রাউন্ড থেকে ফিরলে লক সক্রিয়"
                                 } else {
-                                    "✅ Biometric unlock required on app launch"
+                                    "✅ Biometric unlock required on launch & app resume"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = TallyEmeraldGreen,
@@ -1516,7 +1373,7 @@ fun SettingsScreen(
                                         imageVector = Icons.Default.Lock,
                                         contentDescription = null,
                                         modifier = Modifier.size(14.dp),
-                                        tint = TallyCyanRefraction
+                                        tint = MaterialTheme.colorScheme.primary
                                     )
                                 },
                                 testTag = "lock_app_now_button"
@@ -1527,7 +1384,7 @@ fun SettingsScreen(
             }
         }
 
-        // 2. Profile / Business Branding, Account Mode (Business vs Individual) & Currency Customization
+        // 2. Profile / Business Branding & Account Mode
         item(key = "business_branding_card") {
             val isIndividual = settings.accountType.equals("INDIVIDUAL", ignoreCase = true)
 
@@ -1550,7 +1407,7 @@ fun SettingsScreen(
                         Icon(
                             imageVector = if (isIndividual) Icons.Default.Person else Icons.Default.Storefront,
                             contentDescription = null,
-                            tint = if (isIndividual) TallyCyanRefraction else TallyEmeraldGreen
+                            tint = if (isIndividual) MaterialTheme.colorScheme.primary else TallyEmeraldGreen
                         )
                         Text(
                             text = strings.businessBrandingTitle,
@@ -1559,7 +1416,6 @@ fun SettingsScreen(
                         )
                     }
 
-                    // Owner Profile Picture Section (Default: Google Profile Photo, Override: Local Device Photo with No Sync)
                     val effectivePhoto = settings.effectiveProfilePhoto
                     val hasCustomLocalPhoto = settings.profilePhotoUri.isNotBlank()
                     val hasGooglePhoto = settings.googlePhotoUrl.isNotBlank()
@@ -1579,8 +1435,14 @@ fun SettingsScreen(
                             modifier = Modifier
                                 .size(64.dp)
                                 .clickable {
-                                    ownerPhotoPickerLauncher.launch(
-                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                    ownerPhotoPickerLauncher.safeLaunch(
+                                        input = PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                                        onBeforeLaunch = { viewModel.suppressNextAutoLock() },
+                                        onUnavailable = {
+                                            viewModel.showStatusMessage(
+                                                if (strings.isBn) "গ্যালারি অ্যাপ পাওয়া যায়নি" else "Gallery picker unavailable"
+                                            )
+                                        }
                                     )
                                 }
                                 .testTag("settings_owner_avatar_picker"),
@@ -1669,8 +1531,14 @@ fun SettingsScreen(
                                     label = if (strings.isBn) "গ্যালারি থেকে" else "Upload Photo",
                                     selected = false,
                                     onClick = {
-                                        ownerPhotoPickerLauncher.launch(
-                                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                        ownerPhotoPickerLauncher.safeLaunch(
+                                            input = PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                                            onBeforeLaunch = { viewModel.suppressNextAutoLock() },
+                                            onUnavailable = {
+                                                viewModel.showStatusMessage(
+                                                    if (strings.isBn) "গ্যালারি অ্যাপ পাওয়া যায়নি" else "Gallery picker unavailable"
+                                                )
+                                            }
                                         )
                                     },
                                     useDarkGlass = useDarkGlass,
@@ -1683,7 +1551,6 @@ fun SettingsScreen(
                                             tint = profileAccent
                                         )
                                     },
-                                    modifier = Modifier.height(42.dp),
                                     testTag = "upload_owner_photo_button"
                                 )
                                 if (hasCustomLocalPhoto) {
@@ -1694,9 +1561,7 @@ fun SettingsScreen(
                                             if (strings.isBn) "রিসেট" else "Reset"
                                         },
                                         selected = false,
-                                        onClick = {
-                                            viewModel.updateOwnerProfilePhoto(context, null)
-                                        },
+                                        onClick = { viewModel.updateOwnerProfilePhoto(null) },
                                         useDarkGlass = useDarkGlass,
                                         accentColor = TallyGoldAccent,
                                         leadingIcon = {
@@ -1707,7 +1572,6 @@ fun SettingsScreen(
                                                 tint = TallyGoldAccent
                                             )
                                         },
-                                        modifier = Modifier.height(42.dp),
                                         testTag = "reset_owner_photo_to_google_button"
                                     )
                                 }
@@ -1715,27 +1579,15 @@ fun SettingsScreen(
                         }
                     }
 
-                    // Scan Existing Customer Phone Numbers in Ledger for Contact Photos
+                    // Single clickable row for Contact Photo Scan (no nested clickable chip!)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .defaultMinSize(minHeight = 56.dp)
                             .clip(RoundedCornerShape(14.dp))
                             .background(TallyCyanRefraction.copy(alpha = 0.08f))
                             .border(1.dp, TallyCyanRefraction.copy(alpha = 0.30f), RoundedCornerShape(14.dp))
-                            .clickable {
-                                val hasPerm = ContextCompat.checkSelfPermission(
-                                    context,
-                                    Manifest.permission.READ_CONTACTS
-                                ) == PackageManager.PERMISSION_GRANTED
-                                if (hasPerm) {
-                                    viewModel.scanExistingCustomersForContactPhotos(
-                                        context,
-                                        showBannerOnResult = true
-                                    )
-                                } else {
-                                    contactsPhotoScanPermissionLauncher.launch(Manifest.permission.READ_CONTACTS)
-                                }
-                            }
+                            .clickable { triggerContactPhotoScan() }
                             .padding(horizontal = 12.dp, vertical = 10.dp)
                             .testTag("settings_scan_contact_photos_button"),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -1753,7 +1605,7 @@ fun SettingsScreen(
                                 },
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
-                                color = TallyCyanRefraction
+                                color = MaterialTheme.colorScheme.primary
                             )
                             Text(
                                 text = if (strings.isBn) {
@@ -1766,30 +1618,22 @@ fun SettingsScreen(
                             )
                         }
                         Spacer(modifier = Modifier.size(8.dp))
-                        LiquidFilterChip(
-                            label = if (strings.isBn) "স্ক্যান" else "Scan",
-                            selected = false,
-                            onClick = {
-                                val hasPerm = ContextCompat.checkSelfPermission(
-                                    context,
-                                    Manifest.permission.READ_CONTACTS
-                                ) == PackageManager.PERMISSION_GRANTED
-                                if (hasPerm) {
-                                    viewModel.scanExistingCustomersForContactPhotos(
-                                        context,
-                                        showBannerOnResult = true
-                                    )
-                                } else {
-                                    contactsPhotoScanPermissionLauncher.launch(Manifest.permission.READ_CONTACTS)
-                                }
-                            },
-                            useDarkGlass = useDarkGlass,
-                            accentColor = TallyCyanRefraction,
-                            testTag = "settings_scan_contact_photos_chip"
-                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(if (useDarkGlass) Color(0xFF334155) else Color(0xFFE2E8F0))
+                                .border(1.dp, TallyCyanRefraction.copy(alpha = 0.5f), RoundedCornerShape(50))
+                                .padding(horizontal = 14.dp, vertical = 8.dp)
+                                .testTag("settings_scan_contact_photos_chip")
+                        ) {
+                            Text(
+                                text = if (strings.isBn) "স্ক্যান" else "Scan",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
                     }
 
-                    // Account Mode Selector: Business vs Individual
                     Text(
                         text = if (strings.isBn) "অ্যাকাউন্টের ধরন" else "Account Type (Mode)",
                         style = MaterialTheme.typography.labelLarge,
@@ -1829,7 +1673,7 @@ fun SettingsScreen(
                             .fillMaxWidth()
                             .testTag("settings_business_name_input"),
                         colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = if (isIndividual) TallyCyanRefraction else TallyEmeraldGreen,
+                            focusedBorderColor = if (isIndividual) MaterialTheme.colorScheme.primary else TallyEmeraldGreen,
                             unfocusedBorderColor = MaterialTheme.colorScheme.outline
                         )
                     )
@@ -1844,12 +1688,11 @@ fun SettingsScreen(
                             .fillMaxWidth()
                             .testTag("settings_owner_phone_input"),
                         colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = if (isIndividual) TallyCyanRefraction else TallyEmeraldGreen,
+                            focusedBorderColor = if (isIndividual) MaterialTheme.colorScheme.primary else TallyEmeraldGreen,
                             unfocusedBorderColor = MaterialTheme.colorScheme.outline
                         )
                     )
 
-                    // Currency presets + Custom input
                     Text(
                         text = strings.currencySymbolLabel,
                         style = MaterialTheme.typography.labelLarge,
@@ -1873,6 +1716,7 @@ fun SettingsScreen(
                         OutlinedTextField(
                             value = currencySymbol,
                             onValueChange = { if (it.length <= 4) currencySymbol = it },
+                            label = { Text(if (strings.isBn) "কাস্টম" else "Custom") },
                             singleLine = true,
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier
@@ -1891,7 +1735,7 @@ fun SettingsScreen(
                             )
                         },
                         accentColor = if (isIndividual) TallyCyanRefraction else TallyEmeraldGreen,
-                        secondaryColor = if (isIndividual) Color(0xFF0077B6) else Color(0xFF007E33),
+                        secondaryColor = if (isIndividual) Color(0xFF0077B6) else Color(0xFF059669),
                         modifier = Modifier.fillMaxWidth(),
                         testTag = "save_branding_button"
                     ) {
@@ -1911,7 +1755,7 @@ fun SettingsScreen(
             }
         }
 
-        // 3A. Customizable Payment / Transaction Methods Management
+        // 3A. Payment Methods Management
         item(key = "custom_payment_methods_card") {
             LiquidGlassCard(
                 useDarkGlass = useDarkGlass,
@@ -1938,7 +1782,7 @@ fun SettingsScreen(
                             Icon(
                                 imageVector = Icons.Default.Payments,
                                 contentDescription = null,
-                                tint = TallyCyanRefraction
+                                tint = MaterialTheme.colorScheme.primary
                             )
                             Text(
                                 text = if (strings.isBn) "পেমেন্ট ও লেনদেনের মাধ্যম" else "Payment & Transaction Methods",
@@ -1947,17 +1791,22 @@ fun SettingsScreen(
                             )
                         }
                         if (settings.paymentMethods.isNotEmpty()) {
-                            Text(
-                                text = if (strings.isBn) "সব মুছুন" else "Clear All",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = TallyRubyRed,
+                            Box(
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
+                                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                    .clip(RoundedCornerShape(10.dp))
                                     .clickable { showClearMethodsConfirm = true }
-                                    .padding(horizontal = 8.dp, vertical = 4.dp)
-                                    .testTag("clear_all_payment_methods_button")
-                            )
+                                    .padding(horizontal = 10.dp, vertical = 12.dp)
+                                    .testTag("clear_all_payment_methods_button"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = if (strings.isBn) "সব মুছুন" else "Clear All",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = TallyRubyRed
+                                )
+                            }
                         }
                     }
 
@@ -2031,7 +1880,7 @@ fun SettingsScreen(
             }
         }
 
-        // 3B. Customizable Categories Management
+        // 3B. Categories Management
         item(key = "custom_categories_card") {
             LiquidGlassCard(
                 useDarkGlass = useDarkGlass,
@@ -2067,17 +1916,22 @@ fun SettingsScreen(
                             )
                         }
                         if (settings.customCategories.isNotEmpty()) {
-                            Text(
-                                text = if (strings.isBn) "সব মুছুন" else "Clear All",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = TallyRubyRed,
+                            Box(
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
+                                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                    .clip(RoundedCornerShape(10.dp))
                                     .clickable { showClearCategoriesConfirm = true }
-                                    .padding(horizontal = 8.dp, vertical = 4.dp)
-                                    .testTag("clear_all_categories_button")
-                            )
+                                    .padding(horizontal = 10.dp, vertical = 12.dp)
+                                    .testTag("clear_all_categories_button"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = if (strings.isBn) "সব মুছুন" else "Clear All",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = TallyRubyRed
+                                )
+                            }
                         }
                     }
 
@@ -2141,7 +1995,7 @@ fun SettingsScreen(
             }
         }
 
-        // 4. Full JSON Database Export & Import for Backup
+        // 4. Full JSON Database Export & Import
         item(key = "json_backup_restore_card") {
             LiquidGlassCard(
                 useDarkGlass = useDarkGlass,
@@ -2173,7 +2027,15 @@ fun SettingsScreen(
                         SpringyLiquidButton(
                             onClick = {
                                 val fileName = "tallykhata_backup_${System.currentTimeMillis()}.json"
-                                exportJsonLauncher.launch(fileName)
+                                exportJsonLauncher.safeLaunch(
+                                    input = fileName,
+                                    onBeforeLaunch = { viewModel.suppressNextAutoLock() },
+                                    onUnavailable = {
+                                        viewModel.showStatusMessage(
+                                            if (strings.isBn) "ফাইল সেভ পিকার পাওয়া যায়নি" else "File saver unavailable"
+                                        )
+                                    }
+                                )
                             },
                             accentColor = TallyCyanRefraction,
                             secondaryColor = Color(0xFF0077B6),
@@ -2196,7 +2058,7 @@ fun SettingsScreen(
 
                         SpringyLiquidButton(
                             onClick = {
-                                importJsonLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                                pendingDestructiveRestore = DestructiveRestoreAction.IMPORT_JSON
                             },
                             accentColor = TallyRubyRed,
                             secondaryColor = Color(0xFFB71C1C),
@@ -2220,6 +2082,58 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+
+    pendingDestructiveRestore?.let { action ->
+        val title = when (action) {
+            DestructiveRestoreAction.IMPORT_JSON ->
+                if (strings.isBn) "JSON ব্যাকআপ রিস্টোর করবেন?" else "Import JSON Backup?"
+            DestructiveRestoreAction.PULL_DOCS ->
+                if (strings.isBn) "Google Docs থেকে রিস্টোর করবেন?" else "Restore from Google Docs?"
+            DestructiveRestoreAction.PULL_SHEETS ->
+                if (strings.isBn) "Google Sheets থেকে রিস্টোর করবেন?" else "Restore from Google Sheets?"
+            DestructiveRestoreAction.AUTO_RESTORE ->
+                if (strings.isBn) "ক্লাউড থেকে অটো রিস্টোর করবেন?" else "Auto Restore from Cloud?"
+        }
+        val msg = if (strings.isBn) {
+            "এতে ক্লাউড/ফাইলের হিসাবের সাথে বর্তমান ফোনের ডাটা মার্জ বা রিপ্লেস হবে। এগিয়ে যেতে চান?"
+        } else {
+            "This will restore and merge ledger records from the selected backup source. Continue?"
+        }
+
+        ConfirmActionDialog(
+            title = title,
+            message = msg,
+            confirmLabel = if (strings.isBn) "হ্যাঁ, রিস্টোর করুন" else "Restore",
+            cancelLabel = strings.cancelButton,
+            icon = Icons.Default.CloudDownload,
+            accentColor = TallyGoldAccent,
+            useDarkGlass = useDarkGlass,
+            onConfirm = {
+                when (action) {
+                    DestructiveRestoreAction.IMPORT_JSON -> {
+                        importJsonLauncher.safeLaunch(
+                            input = arrayOf("application/json", "text/plain", "*/*"),
+                            onBeforeLaunch = { viewModel.suppressNextAutoLock() },
+                            onUnavailable = {
+                                viewModel.showStatusMessage(
+                                    if (strings.isBn) "ফাইল পিকার পাওয়া যায়নি" else "File picker unavailable"
+                                )
+                            }
+                        )
+                    }
+                    DestructiveRestoreAction.PULL_DOCS ->
+                        launchSyncAction(GoogleDocsSyncAction.PULL_FROM_DOCS, customDocInput)
+                    DestructiveRestoreAction.PULL_SHEETS ->
+                        launchSyncAction(GoogleDocsSyncAction.PULL_FROM_SHEETS, customSheetInput)
+                    DestructiveRestoreAction.AUTO_RESTORE ->
+                        launchSyncAction(GoogleDocsSyncAction.AUTO_RESTORE, null)
+                }
+            },
+            onDismiss = { pendingDestructiveRestore = null },
+            confirmTestTag = "confirm_destructive_restore_button",
+            cancelTestTag = "cancel_destructive_restore_button"
+        )
     }
 
     categoryToDelete?.let { cat ->
@@ -2312,6 +2226,225 @@ fun SettingsScreen(
     }
 }
 
+@Composable
+private fun CloudTargetExpandableCard(
+    title: String,
+    icon: ImageVector,
+    iconTint: Color,
+    isConnected: Boolean,
+    connectedId: String,
+    lastSyncedAtMillis: Long,
+    expanded: Boolean,
+    onToggleExpand: () -> Unit,
+    toggleTestTag: String,
+    openButtonTestTag: String,
+    openContentDesc: String,
+    onOpenExternal: () -> Unit,
+    inputValue: String,
+    onInputChange: (String) -> Unit,
+    inputLabel: String,
+    inputTestTag: String,
+    pushLabel: String,
+    pushTestTag: String,
+    pushColor: Color,
+    pushSecondaryColor: Color,
+    onPushClick: () -> Unit,
+    pullLabel: String,
+    pullTestTag: String,
+    pullColor: Color,
+    pullSecondaryColor: Color,
+    onPullClick: () -> Unit,
+    strings: AppStrings
+) {
+    val expandDesc = if (expanded) {
+        if (strings.isBn) "প্রসারিত" else "Expanded"
+    } else {
+        if (strings.isBn) "সংকুচিত" else "Collapsed"
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(
+                if (isConnected) {
+                    TallyEmeraldGreen.copy(alpha = 0.10f)
+                } else {
+                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                }
+            )
+            .border(
+                1.dp,
+                if (isConnected) {
+                    TallyEmeraldGreen.copy(alpha = 0.4f)
+                } else {
+                    MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
+                },
+                RoundedCornerShape(14.dp)
+            )
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .defaultMinSize(minHeight = 48.dp)
+                .semantics { stateDescription = expandDesc }
+                .clickable(onClick = onToggleExpand)
+                .padding(horizontal = 12.dp, vertical = 10.dp)
+                .testTag(toggleTestTag),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = iconTint,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold
+                )
+                if (isConnected) {
+                    Text(
+                        text = if (strings.isBn) "✅ যুক্ত" else "✅ Connected",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = TallyEmeraldGreen,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                if (isConnected) {
+                    IconButton(
+                        onClick = onOpenExternal,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .background(TallyEmeraldGreen.copy(alpha = 0.18f))
+                            .testTag(openButtonTestTag)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                            contentDescription = openContentDesc,
+                            tint = TallyEmeraldGreen,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+                Icon(
+                    imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                    contentDescription = if (expanded) {
+                        if (strings.isBn) "সংকুচিত করুন" else "Collapse"
+                    } else {
+                        if (strings.isBn) "প্রসারিত করুন" else "Expand"
+                    },
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+
+        AnimatedVisibility(
+            visible = expanded,
+            enter = fadeIn() + expandVertically(),
+            exit = fadeOut() + shrinkVertically()
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (isConnected) {
+                    val timeStr = if (lastSyncedAtMillis > 0L) {
+                        " • " + LocalizationProvider.formatTimestamp(lastSyncedAtMillis, strings.isBn)
+                    } else {
+                        ""
+                    }
+                    Text(
+                        text = "ID: $connectedId$timeStr",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                OutlinedTextField(
+                    value = inputValue,
+                    onValueChange = onInputChange,
+                    label = { Text(inputLabel) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag(inputTestTag),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = pushColor,
+                        unfocusedBorderColor = MaterialTheme.colorScheme.outline
+                    )
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    SpringyLiquidButton(
+                        onClick = onPushClick,
+                        accentColor = pushColor,
+                        secondaryColor = pushSecondaryColor,
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                        testTag = pushTestTag
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Sync,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = pushLabel,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    SpringyLiquidButton(
+                        onClick = onPullClick,
+                        accentColor = pullColor,
+                        secondaryColor = pullSecondaryColor,
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                        testTag = pullTestTag
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.CloudSync,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = pullLabel,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 internal fun shouldShowAccess403Help(
     isSignedIn: Boolean,
     isDocConnected: Boolean,
@@ -2336,4 +2469,3 @@ internal fun shouldShowAccess403Help(
         lastSyncError.isBlank()
     return !(isSignedIn && hasWorkingSync)
 }
-

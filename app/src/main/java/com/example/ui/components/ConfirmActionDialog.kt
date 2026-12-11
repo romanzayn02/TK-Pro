@@ -23,7 +23,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -101,32 +100,31 @@ fun ConfirmActionDialog(
                 ) {
                     SpringyLiquidButton(
                         onClick = onDismiss,
-                        accentColor = if (useDarkGlass) Color(0xFF475569) else Color(0xFF94A3B8),
-                        secondaryColor = if (useDarkGlass) Color(0xFF334155) else Color(0xFF64748B),
+                        accentColor = if (useDarkGlass) Color(0xFF475569) else Color(0xFFE2E8F0),
+                        secondaryColor = if (useDarkGlass) Color(0xFF334155) else Color(0xFFCBD5E1),
+                        contentColor = if (useDarkGlass) Color.White else Color(0xFF0F172A),
                         modifier = Modifier.weight(1f),
                         testTag = cancelTestTag
                     ) {
                         Text(
                             text = cancelLabel,
-                            fontWeight = FontWeight.SemiBold,
-                            color = Color.White
+                            fontWeight = FontWeight.SemiBold
                         )
                     }
 
                     SpringyLiquidButton(
                         onClick = {
-                            onDismiss()
                             onConfirm()
+                            onDismiss()
                         },
                         accentColor = accentColor,
-                        secondaryColor = if (accentColor == TallyRubyRed) Color(0xFFB71C1C) else accentColor.copy(alpha = 0.8f),
+                        secondaryColor = if (accentColor == TallyRubyRed) Color(0xFFB71C1C) else accentColor,
                         modifier = Modifier.weight(1.1f),
                         testTag = confirmTestTag
                     ) {
                         Text(
                             text = confirmLabel,
-                            fontWeight = FontWeight.Bold,
-                            color = Color.White
+                            fontWeight = FontWeight.Bold
                         )
                     }
                 }

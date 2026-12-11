@@ -16,3 +16,10 @@
 local.properties
 .env
 debug.keystore
+*.apk
+*.aab
+*.jks
+*.keystore
+apk_output/
+google-services.json
+firebase-applet-config.json

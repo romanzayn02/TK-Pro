@@ -1,17 +1,21 @@
 package com.example.ui.screens
 
-import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -25,11 +29,15 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.AddAPhoto
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Receipt
 import androidx.compose.material.icons.filled.ReceiptLong
 import androidx.compose.material.icons.filled.Share
@@ -42,90 +50,38 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.material.icons.filled.AddAPhoto
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.data.CustomerWithBalance
+import com.example.data.MoneyMath
+import com.example.data.PartySyncService
 import com.example.data.TransactionEntity
 import com.example.data.TransactionWithCustomer
 import com.example.ui.AppStrings
 import com.example.ui.LocalizationProvider
+import com.example.ui.components.AnimatedBalanceText
 import com.example.ui.components.ConfirmActionDialog
+import com.example.ui.components.IntentHelpers
+import com.example.ui.components.IntentHelpers.safeLaunch
 import com.example.ui.components.LiquidGlassCard
 import com.example.ui.components.SpringyLiquidButton
 import com.example.ui.theme.TallyCyanRefraction
 import com.example.ui.theme.TallyEmeraldGreen
 import com.example.ui.theme.TallyGoldAccent
 import com.example.ui.theme.TallyRubyRed
-import androidx.core.content.FileProvider
 import java.io.File
 import kotlin.math.abs
-
-private fun sendDirectWhatsAppMessage(
-    context: android.content.Context,
-    customerPhone: String?,
-    messageText: String,
-    chooserTitle: String
-) {
-    val rawDigits = customerPhone?.filter { it.isDigit() }.orEmpty()
-    val formattedWaPhone = when {
-        rawDigits.length == 11 && rawDigits.startsWith("01") -> "88$rawDigits"
-        rawDigits.startsWith("00") -> rawDigits.removePrefix("00")
-        else -> rawDigits
-    }
-    val encodedMsg = Uri.encode(messageText)
-    val waUri = if (formattedWaPhone.isNotBlank()) {
-        Uri.parse("https://wa.me/$formattedWaPhone?text=$encodedMsg")
-    } else {
-        Uri.parse("https://wa.me/?text=$encodedMsg")
-    }
-
-    var launched = false
-    for (pkg in listOf("com.whatsapp", "com.whatsapp.w4b")) {
-        if (!launched) {
-            try {
-                val pkgIntent = Intent(Intent.ACTION_VIEW, waUri).apply {
-                    setPackage(pkg)
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                context.startActivity(pkgIntent)
-                launched = true
-            } catch (_: Exception) {
-            }
-        }
-    }
-
-    if (!launched) {
-        try {
-            val fallbackIntent = Intent(Intent.ACTION_VIEW, waUri).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(fallbackIntent)
-        } catch (_: Exception) {
-            try {
-                val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                    type = "text/plain"
-                    putExtra(Intent.EXTRA_TEXT, messageText)
-                }
-                context.startActivity(Intent.createChooser(sendIntent, chooserTitle))
-            } catch (_: Exception) {
-            }
-        }
-    }
-}
 
 internal fun buildSingleTransactionShareText(
     transaction: TransactionEntity,
@@ -134,95 +90,103 @@ internal fun buildSingleTransactionShareText(
     currency: String,
     isBn: Boolean,
     businessName: String = "",
-    ownerPhone: String = ""
+    ownerPhone: String = "",
+    liveStatementUrl: String? = null
 ): String {
-    val isDebit = transaction.type == "DEBIT"
+    val isDebit = MoneyMath.normalizeTxType(transaction.type) == "DEBIT"
     val amountFormatted = LocalizationProvider.formatAmount(transaction.amount, currency, isBn)
     val dateFormatted = LocalizationProvider.formatTimestamp(transaction.timestamp, isBn)
     val methodLabel = LocalizationProvider.paymentMethodLabel(transaction.paymentMethod, isBn)
     val cleanSender = businessName.trim()
     val cleanPhone = ownerPhone.trim()
+    val cleanUrl = liveStatementUrl?.trim().orEmpty()
 
     return buildString {
         if (isBn) {
             if (cleanSender.isNotEmpty()) {
-                append("🧾 $cleanSender — লেনদেনের রশিদ\n")
+                append("🧾 *$cleanSender — লেনদেন রশিদ*\n")
             } else {
-                append("🧾 লেনদেনের রশিদ\n")
+                append("🧾 *লেনদেন রশিদ*\n")
             }
-            append("━━━━━━━━━━━━━━━\n")
+            append("────────────────────\n")
             if (!customerName.isNullOrBlank()) {
-                append("প্রিয় $customerName,\n")
+                append("গ্রাহক: *$customerName*\n")
             }
             if (isDebit) {
-                append("আপনার নামে $amountFormatted নতুন বাকি লেখা হয়েছে।\n")
+                append("ধরন: *বাকি যুক্ত* (+ $amountFormatted)\n")
             } else {
-                append("আপনার দেওয়া $amountFormatted জমা হিসেবে গ্রহণ করা হয়েছে। ধন্যবাদ!\n")
+                append("ধরন: *জমা / পরিশোধ গৃহীত* ($amountFormatted)\n")
             }
-            append("🗓️ তারিখ ও সময়: $dateFormatted\n")
+            append("তারিখ ও সময়: $dateFormatted\n")
             if (methodLabel.isNotBlank()) {
-                append("💳 পেমেন্টের মাধ্যম: $methodLabel\n")
+                append("মাধ্যম: $methodLabel\n")
             }
             if (transaction.category.isNotBlank()) {
-                append("🏷️ খাত: ${transaction.category}\n")
+                append("খাত: ${transaction.category}\n")
             }
             if (transaction.note.isNotBlank()) {
-                append("📝 বিবরণ: ${transaction.note}\n")
+                append("বিবরণ: ${transaction.note}\n")
             }
             if (balanceAfterTransaction != null) {
                 val balFormatted = LocalizationProvider.formatAmount(abs(balanceAfterTransaction), currency, true)
-                append("━━━━━━━━━━━━━━━\n")
+                append("────────────────────\n")
                 when {
-                    balanceAfterTransaction > 0.001 ->
-                        append("📊 এই লেনদেনের পর আপনার মোট বকেয়া: $balFormatted\n")
-                    balanceAfterTransaction < -0.001 ->
-                        append("📊 এই লেনদেনের পর আমাদের কাছে আপনার জমা আছে: $balFormatted\n")
+                    balanceAfterTransaction >= MoneyMath.BALANCE_EPSILON ->
+                        append("এই লেনদেনের পর মোট বকেয়া: *$balFormatted*\n")
+                    balanceAfterTransaction <= -MoneyMath.BALANCE_EPSILON ->
+                        append("এই লেনদেনের পর অগ্রিম জমা: *$balFormatted*\n")
                     else ->
-                        append("📊 এই লেনদেনের পর আপনার সব হিসাব পরিশোধিত (বকেয়া: $currency ০)\n")
+                        append("এই লেনদেনের পর হিসাব পরিশোধিত (*$currency ০*)\n")
                 }
             }
+            if (cleanUrl.isNotEmpty()) {
+                append("লাইভ হিসাব: $cleanUrl\n")
+            }
             if (cleanPhone.isNotEmpty()) {
-                append("📞 যোগাযোগ: $cleanPhone")
+                append("যোগাযোগ: ${LocalizationProvider.toBengaliDigits(cleanPhone)}")
             }
         } else {
             if (cleanSender.isNotEmpty()) {
-                append("🧾 $cleanSender — Transaction Receipt\n")
+                append("🧾 *$cleanSender — Transaction Receipt*\n")
             } else {
-                append("🧾 Transaction Receipt\n")
+                append("🧾 *Transaction Receipt*\n")
             }
-            append("━━━━━━━━━━━━━━━\n")
+            append("────────────────────\n")
             if (!customerName.isNullOrBlank()) {
-                append("Dear $customerName,\n")
+                append("Party: *$customerName*\n")
             }
             if (isDebit) {
-                append("An amount of $amountFormatted has been added to your due balance.\n")
+                append("Entry: *Due Added* ($amountFormatted)\n")
             } else {
-                append("We have received your payment of $amountFormatted. Thank you!\n")
+                append("Entry: *Payment Received* ($amountFormatted)\n")
             }
-            append("🗓️ Date & Time: $dateFormatted\n")
+            append("Date & Time: $dateFormatted\n")
             if (methodLabel.isNotBlank()) {
-                append("💳 Payment Method: $methodLabel\n")
+                append("Method: $methodLabel\n")
             }
             if (transaction.category.isNotBlank()) {
-                append("🏷️ Category: ${transaction.category}\n")
+                append("Category: ${transaction.category}\n")
             }
             if (transaction.note.isNotBlank()) {
-                append("📝 Note: ${transaction.note}\n")
+                append("Note: ${transaction.note}\n")
             }
             if (balanceAfterTransaction != null) {
                 val balFormatted = LocalizationProvider.formatAmount(abs(balanceAfterTransaction), currency, false)
-                append("━━━━━━━━━━━━━━━\n")
+                append("────────────────────\n")
                 when {
-                    balanceAfterTransaction > 0.001 ->
-                        append("📊 Your total due after this entry: $balFormatted\n")
-                    balanceAfterTransaction < -0.001 ->
-                        append("📊 Your advance credit with us after this entry: $balFormatted\n")
+                    balanceAfterTransaction >= MoneyMath.BALANCE_EPSILON ->
+                        append("Total due after entry: *$balFormatted*\n")
+                    balanceAfterTransaction <= -MoneyMath.BALANCE_EPSILON ->
+                        append("Advance credit after entry: *$balFormatted*\n")
                     else ->
-                        append("📊 Your account is fully settled after this entry (Due: $currency 0)\n")
+                        append("Account settled after entry (*$currency 0*)\n")
                 }
             }
+            if (cleanUrl.isNotEmpty()) {
+                append("Live statement: $cleanUrl\n")
+            }
             if (cleanPhone.isNotEmpty()) {
-                append("📞 Contact: $cleanPhone")
+                append("Contact: $cleanPhone")
             }
         }
     }.trimEnd()
@@ -234,36 +198,37 @@ internal fun buildCustomerLedgerStatementText(
     currency: String,
     isBn: Boolean,
     businessName: String = "",
-    ownerPhone: String = ""
+    ownerPhone: String = "",
+    liveStatementUrl: String? = null
 ): String {
     val customer = customerDetail.customer
     val net = customerDetail.netBalance
     val cleanSender = businessName.trim()
     val cleanPhone = ownerPhone.trim()
+    val cleanUrl = liveStatementUrl?.trim().orEmpty()
 
     return buildString {
         if (isBn) {
             if (cleanSender.isNotEmpty()) {
-                append("📊 $cleanSender — হিসাবের বিবরণী\n")
+                append("📊 *$cleanSender — হিসাবের বিবরণী*\n")
             } else {
-                append("📊 হিসাবের বিবরণী\n")
+                append("📊 *হিসাবের বিবরণী*\n")
             }
-            append("━━━━━━━━━━━━━━━\n")
-            append("প্রিয় ${customer.name},\n")
-            append("আপনার হিসাবের সারসংক্ষেপ নিচে দেওয়া হলো:\n")
-            append("• মোট বাকি নেওয়া: ${LocalizationProvider.formatAmount(customerDetail.totalDebit, currency, true)}\n")
-            append("• মোট পরিশোধ ও জমা: ${LocalizationProvider.formatAmount(customerDetail.totalCredit, currency, true)}\n")
+            append("────────────────────\n")
+            append("নাম: *${customer.name}*\n")
+            append("মোট বাকি: ${LocalizationProvider.formatAmount(customerDetail.totalDebit, currency, true)}\n")
+            append("মোট জমা: ${LocalizationProvider.formatAmount(customerDetail.totalCredit, currency, true)}\n")
             val netFormatted = LocalizationProvider.formatAmount(abs(net), currency, true)
             when {
-                net > 0.001 -> append("• আপনার বর্তমান মোট বকেয়া: $netFormatted\n")
-                net < -0.001 -> append("• আমাদের কাছে আপনার বর্তমান জমা: $netFormatted\n")
-                else -> append("• বর্তমান অবস্থা: আপনার সব হিসাব পরিশোধিত ($currency ০)\n")
+                net >= MoneyMath.BALANCE_EPSILON -> append("বর্তমান মোট বকেয়া: *$netFormatted*\n")
+                net <= -MoneyMath.BALANCE_EPSILON -> append("বর্তমান অগ্রিম জমা: *$netFormatted*\n")
+                else -> append("বর্তমান অবস্থা: *সম্পূর্ণ পরিশোধিত ($currency ০)*\n")
             }
             if (transactions.isNotEmpty()) {
-                append("━━━━━━━━━━━━━━━\n")
-                append("সাম্প্রতিক লেনদেন:\n")
-                transactions.take(10).forEach { tx ->
-                    val txWord = if (tx.type == "DEBIT") "বাকি" else "জমা"
+                append("────────────────────\n")
+                append("*সাম্প্রতিক লেনদেন:*\n")
+                transactions.take(15).forEach { tx ->
+                    val txWord = if (MoneyMath.normalizeTxType(tx.type) == "DEBIT") "বাকি" else "জমা"
                     val tAmt = LocalizationProvider.formatAmount(tx.amount, currency, true)
                     val tDate = LocalizationProvider.formatTimestamp(tx.timestamp, true)
                     val catTag = if (tx.category.isNotBlank()) " (${tx.category})" else ""
@@ -272,32 +237,34 @@ internal fun buildCustomerLedgerStatementText(
                     append("\n")
                 }
             }
+            if (cleanUrl.isNotEmpty()) {
+                append("────────────────────\n")
+                append("লাইভ হিসাব দেখুন: $cleanUrl\n")
+            }
             if (cleanPhone.isNotEmpty()) {
-                append("━━━━━━━━━━━━━━━\n")
-                append("📞 যোগাযোগ: $cleanPhone")
+                append("যোগাযোগ: ${LocalizationProvider.toBengaliDigits(cleanPhone)}")
             }
         } else {
             if (cleanSender.isNotEmpty()) {
-                append("📊 $cleanSender — Account Statement\n")
+                append("📊 *$cleanSender — Account Statement*\n")
             } else {
-                append("📊 Account Statement\n")
+                append("📊 *Account Statement*\n")
             }
-            append("━━━━━━━━━━━━━━━\n")
-            append("Dear ${customer.name},\n")
-            append("Here is your latest account summary:\n")
-            append("• Total Due Added: ${LocalizationProvider.formatAmount(customerDetail.totalDebit, currency, false)}\n")
-            append("• Total Paid / Received: ${LocalizationProvider.formatAmount(customerDetail.totalCredit, currency, false)}\n")
+            append("────────────────────\n")
+            append("Party: *${customer.name}*\n")
+            append("Total Due Added: ${LocalizationProvider.formatAmount(customerDetail.totalDebit, currency, false)}\n")
+            append("Total Paid / Received: ${LocalizationProvider.formatAmount(customerDetail.totalCredit, currency, false)}\n")
             val netFormatted = LocalizationProvider.formatAmount(abs(net), currency, false)
             when {
-                net > 0.001 -> append("• Your Current Total Due: $netFormatted\n")
-                net < -0.001 -> append("• Your Current Advance Credit: $netFormatted\n")
-                else -> append("• Current Status: All dues settled ($currency 0)\n")
+                net >= MoneyMath.BALANCE_EPSILON -> append("Current Total Due: *$netFormatted*\n")
+                net <= -MoneyMath.BALANCE_EPSILON -> append("Current Advance Credit: *$netFormatted*\n")
+                else -> append("Current Status: *Settled ($currency 0)*\n")
             }
             if (transactions.isNotEmpty()) {
-                append("━━━━━━━━━━━━━━━\n")
-                append("Recent Transactions:\n")
-                transactions.take(10).forEach { tx ->
-                    val txWord = if (tx.type == "DEBIT") "Due" else "Paid"
+                append("────────────────────\n")
+                append("*Recent Transactions:*\n")
+                transactions.take(15).forEach { tx ->
+                    val txWord = if (MoneyMath.normalizeTxType(tx.type) == "DEBIT") "Due" else "Paid"
                     val tAmt = LocalizationProvider.formatAmount(tx.amount, currency, false)
                     val tDate = LocalizationProvider.formatTimestamp(tx.timestamp, false)
                     val catTag = if (tx.category.isNotBlank()) " (${tx.category})" else ""
@@ -306,9 +273,12 @@ internal fun buildCustomerLedgerStatementText(
                     append("\n")
                 }
             }
+            if (cleanUrl.isNotEmpty()) {
+                append("────────────────────\n")
+                append("Live statement: $cleanUrl\n")
+            }
             if (cleanPhone.isNotEmpty()) {
-                append("━━━━━━━━━━━━━━━\n")
-                append("📞 Contact: $cleanPhone")
+                append("Contact: $cleanPhone")
             }
         }
     }.trimEnd()
@@ -323,7 +293,9 @@ private fun shareSingleTransaction(
     currency: String,
     strings: AppStrings,
     businessName: String,
-    ownerPhone: String
+    ownerPhone: String,
+    liveStatementUrl: String? = null,
+    onUnavailable: () -> Unit
 ) {
     val shareText = buildSingleTransactionShareText(
         transaction = transaction,
@@ -332,14 +304,16 @@ private fun shareSingleTransaction(
         currency = currency,
         isBn = strings.isBn,
         businessName = businessName,
-        ownerPhone = ownerPhone
+        ownerPhone = ownerPhone,
+        liveStatementUrl = liveStatementUrl
     )
 
-    sendDirectWhatsAppMessage(
+    IntentHelpers.safeLaunchWhatsApp(
         context = context,
-        customerPhone = customerPhone,
-        messageText = shareText,
-        chooserTitle = if (strings.isBn) "লেনদেন শেয়ার করুন" else "Share Transaction"
+        rawPhone = customerPhone.orEmpty(),
+        message = shareText,
+        chooserTitle = if (strings.isBn) "লেনদেন শেয়ার করুন" else "Share Transaction",
+        onUnavailable = onUnavailable
     )
 }
 
@@ -350,7 +324,9 @@ private fun shareCustomerLedgerStatement(
     currency: String,
     strings: AppStrings,
     businessName: String,
-    ownerPhone: String
+    ownerPhone: String,
+    liveStatementUrl: String? = null,
+    onUnavailable: () -> Unit
 ) {
     val statementText = buildCustomerLedgerStatementText(
         customerDetail = customerDetail,
@@ -358,14 +334,50 @@ private fun shareCustomerLedgerStatement(
         currency = currency,
         isBn = strings.isBn,
         businessName = businessName,
-        ownerPhone = ownerPhone
+        ownerPhone = ownerPhone,
+        liveStatementUrl = liveStatementUrl
     )
 
-    sendDirectWhatsAppMessage(
+    IntentHelpers.safeLaunchWhatsApp(
         context = context,
-        customerPhone = customerDetail.customer.phone,
-        messageText = statementText,
-        chooserTitle = if (strings.isBn) "হিসাব বিবরণী শেয়ার করুন" else "Share Ledger Statement"
+        rawPhone = customerDetail.customer.phone,
+        message = statementText,
+        chooserTitle = if (strings.isBn) "হিসাব বিবরণী শেয়ার করুন" else "Share Ledger Statement",
+        onUnavailable = onUnavailable
+    )
+}
+
+@Composable
+private fun DeleteTransactionConfirmDialog(
+    transaction: TransactionEntity,
+    strings: AppStrings,
+    currency: String,
+    useDarkGlass: Boolean,
+    confirmTestTag: String,
+    cancelTestTag: String,
+    onConfirmDelete: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val txTypeName = if (MoneyMath.normalizeTxType(transaction.type) == "DEBIT") strings.debitShort else strings.creditShort
+    val txAmountStr = LocalizationProvider.formatAmount(transaction.amount, currency, strings.isBn)
+    val deleteTxTitle = if (strings.isBn) "লেনদেন মুছে ফেলবেন?" else "Delete Transaction?"
+    val deleteTxMsg = if (strings.isBn) {
+        "$txTypeName ($txAmountStr)-এর এই এন্ট্রিটি স্থায়ীভাবে মুছে ফেলতে চান? এটি অ্যাকাউন্টের মোট ব্যালেন্সে প্রভাব ফেলবে।"
+    } else {
+        "Permanently delete this $txTypeName entry of $txAmountStr? This will adjust the account balance."
+    }
+
+    ConfirmActionDialog(
+        title = deleteTxTitle,
+        message = deleteTxMsg,
+        confirmLabel = if (strings.isBn) "হ্যাঁ, মুছুন" else "Delete",
+        cancelLabel = strings.cancelButton,
+        accentColor = TallyRubyRed,
+        useDarkGlass = useDarkGlass,
+        onConfirm = onConfirmDelete,
+        onDismiss = onDismiss,
+        confirmTestTag = confirmTestTag,
+        cancelTestTag = cancelTestTag
     )
 }
 
@@ -387,6 +399,10 @@ fun CustomerDetailScreen(
     onDeleteTransaction: (Long) -> Unit,
     onDeleteCustomer: () -> Unit,
     onUpdateCustomerPhoto: (Uri?) -> Unit = {},
+    onOpenPartySync: () -> Unit = {},
+    onConfirmTransaction: ((Long, Boolean) -> Unit)? = null,
+    onSuppressAutoLock: () -> Unit = {},
+    onErrorMessage: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     BackHandler(onBack = onBack)
@@ -395,8 +411,8 @@ fun CustomerDetailScreen(
     val customer = customerDetail.customer
     val net = customerDetail.netBalance
     val statusAccent = when {
-        net > 0.001 -> TallyRubyRed
-        net < -0.001 -> TallyEmeraldGreen
+        net >= MoneyMath.BALANCE_EPSILON -> TallyRubyRed
+        net <= -MoneyMath.BALANCE_EPSILON -> TallyEmeraldGreen
         else -> TallyCyanRefraction
     }
 
@@ -408,18 +424,23 @@ fun CustomerDetailScreen(
         }
     }
 
-    var showDeleteCustomerConfirm by remember { mutableStateOf(false) }
-    var pendingDeleteTransaction by remember { mutableStateOf<TransactionEntity?>(null) }
+    var showDeleteCustomerConfirm by rememberSaveable { mutableStateOf(false) }
+    var pendingDeleteTransactionId by rememberSaveable { mutableStateOf<Long?>(null) }
+
+    val pendingDeleteTransaction = remember(pendingDeleteTransactionId, transactions) {
+        pendingDeleteTransactionId?.let { id -> transactions.firstOrNull { it.id == id } }
+    }
 
     val runningBalancesMap = remember(transactions) {
         val chronologicalList = transactions.sortedWith(compareBy<TransactionEntity> { it.timestamp }.thenBy { it.id })
         var currentRunning = 0.0
         val map = mutableMapOf<Long, Double>()
         for (t in chronologicalList) {
-            if (t.type == "DEBIT") {
-                currentRunning += t.amount
-            } else {
-                currentRunning -= t.amount
+            val normalizedType = MoneyMath.normalizeTxType(t.type)
+            if (normalizedType == "DEBIT") {
+                currentRunning = MoneyMath.addExact(currentRunning, t.amount)
+            } else if (normalizedType == "CREDIT") {
+                currentRunning = MoneyMath.subtractExact(currentRunning, t.amount)
             }
             map[t.id] = currentRunning
         }
@@ -438,7 +459,6 @@ fun CustomerDetailScreen(
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Top Customer Header & Balance Summary Card
             item(key = "customer_header_card") {
                 LiquidGlassCard(
                     useDarkGlass = useDarkGlass,
@@ -465,26 +485,32 @@ fun CustomerDetailScreen(
                                 IconButton(
                                     onClick = onBack,
                                     modifier = Modifier
-                                        .size(42.dp)
+                                        .size(48.dp)
                                         .clip(CircleShape)
-                                        .background(Color.White.copy(alpha = 0.14f))
+                                        .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f))
                                         .testTag("back_from_customer_detail_button")
                                 ) {
                                     Icon(
                                         imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                        contentDescription = strings.cancelButton
+                                        contentDescription = if (strings.isBn) "পেছনে যান" else "Back",
+                                        tint = MaterialTheme.colorScheme.onSurface
                                     )
                                 }
 
-                                // Tappable Customer Avatar with Camera Badge to upload/change local photo
                                 val avatarColor = Color(customer.avatarColorHex)
                                 val customerPhoto = customer.photoUri?.trim().orEmpty()
                                 Box(
                                     modifier = Modifier
                                         .size(50.dp)
                                         .clickable {
-                                            customerPhotoPickerLauncher.launch(
-                                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                            customerPhotoPickerLauncher.safeLaunch(
+                                                input = PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                                                onBeforeLaunch = onSuppressAutoLock,
+                                                onUnavailable = {
+                                                    onErrorMessage(
+                                                        if (strings.isBn) "গ্যালারি অ্যাপ পাওয়া যায়নি" else "Gallery picker unavailable"
+                                                    )
+                                                }
                                             )
                                         }
                                         .testTag("customer_detail_avatar_picker"),
@@ -551,17 +577,40 @@ fun CustomerDetailScreen(
                                             }
                                         },
                                         style = MaterialTheme.typography.bodyMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
+                                    if (customer.sharedLinkStatus != "LOCAL") {
+                                        val linkBadgeText = when (customer.sharedLinkStatus) {
+                                            "LINKED" -> if (strings.isBn) "✓ ২-ওয়ে সিঙ্ক যুক্ত" else "✓ 2-Way Synced"
+                                            "PENDING_ACCEPT" -> if (strings.isBn) "রিকোয়েস্ট পাঠানো" else "Request Sent"
+                                            else -> if (strings.isBn) "লাইভ ওয়েব লিংক চালু" else "Live Web Link"
+                                        }
+                                        val linkBadgeColor = when (customer.sharedLinkStatus) {
+                                            "LINKED" -> TallyEmeraldGreen
+                                            "PENDING_ACCEPT" -> TallyGoldAccent
+                                            else -> TallyCyanRefraction
+                                        }
+                                        Text(
+                                            text = linkBadgeText,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = linkBadgeColor,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
                                 }
                             }
 
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 IconButton(
                                     onClick = {
+                                        val liveUrl = customer.sharedViewToken?.takeIf { it.isNotBlank() }?.let {
+                                            PartySyncService.buildStatementUrl(it)
+                                        }
                                         shareCustomerLedgerStatement(
                                             context = context,
                                             customerDetail = customerDetail,
@@ -569,11 +618,17 @@ fun CustomerDetailScreen(
                                             currency = currency,
                                             strings = strings,
                                             businessName = businessName,
-                                            ownerPhone = ownerPhone
+                                            ownerPhone = ownerPhone,
+                                            liveStatementUrl = liveUrl,
+                                            onUnavailable = {
+                                                onErrorMessage(
+                                                    if (strings.isBn) "শেয়ার অ্যাপ পাওয়া যায়নি" else "No sharing app available"
+                                                )
+                                            }
                                         )
                                     },
                                     modifier = Modifier
-                                        .size(38.dp)
+                                        .size(48.dp)
                                         .clip(CircleShape)
                                         .background(TallyCyanRefraction.copy(alpha = 0.18f))
                                         .border(1.dp, TallyCyanRefraction.copy(alpha = 0.5f), CircleShape)
@@ -582,15 +637,15 @@ fun CustomerDetailScreen(
                                     Icon(
                                         imageVector = Icons.Default.Share,
                                         contentDescription = if (strings.isBn) "হিসাব শেয়ার" else "Share Statement",
-                                        tint = TallyCyanRefraction,
-                                        modifier = Modifier.size(18.dp)
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(20.dp)
                                     )
                                 }
 
                                 IconButton(
                                     onClick = { showDeleteCustomerConfirm = true },
                                     modifier = Modifier
-                                        .size(38.dp)
+                                        .size(48.dp)
                                         .clip(CircleShape)
                                         .background(TallyRubyRed.copy(alpha = 0.16f))
                                         .testTag("delete_customer_button")
@@ -599,69 +654,66 @@ fun CustomerDetailScreen(
                                         imageVector = Icons.Default.DeleteOutline,
                                         contentDescription = strings.deleteButton,
                                         tint = TallyRubyRed,
-                                        modifier = Modifier.size(18.dp)
+                                        modifier = Modifier.size(20.dp)
                                     )
                                 }
                             }
                         }
 
-                        // Three mini summary columns: মোট দিয়েছি / পাব, মোট পেয়েছি / দেব, বর্তমান ব্যালেন্স
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             MiniStatBox(
                                 label = strings.debitShort,
-                                value = LocalizationProvider.formatAmount(
-                                    customerDetail.totalDebit,
-                                    currency,
-                                    strings.isBn
-                                ),
+                                amount = customerDetail.totalDebit,
+                                currency = currency,
+                                isBn = strings.isBn,
                                 color = TallyRubyRed,
                                 modifier = Modifier.weight(1f)
                             )
                             MiniStatBox(
                                 label = strings.creditShort,
-                                value = LocalizationProvider.formatAmount(
-                                    customerDetail.totalCredit,
-                                    currency,
-                                    strings.isBn
-                                ),
+                                amount = customerDetail.totalCredit,
+                                currency = currency,
+                                isBn = strings.isBn,
                                 color = TallyEmeraldGreen,
                                 modifier = Modifier.weight(1f)
                             )
                             MiniStatBox(
                                 label = when {
-                                    net > 0.001 -> strings.receivableBadge
-                                    net < -0.001 -> strings.payableBadge
+                                    net >= MoneyMath.BALANCE_EPSILON -> strings.receivableBadge
+                                    net <= -MoneyMath.BALANCE_EPSILON -> strings.payableBadge
                                     else -> strings.settledBadge
                                 },
-                                value = LocalizationProvider.formatAmount(
-                                    abs(net),
-                                    currency,
-                                    strings.isBn
-                                ),
+                                amount = abs(net),
+                                currency = currency,
+                                isBn = strings.isBn,
                                 color = statusAccent,
                                 modifier = Modifier.weight(1f)
                             )
                         }
 
-                        // Quick Communications: Direct Dial (`tel:`), SMS Reminder, and Share Statement
+                        val hasPhone = customer.phone.isNotBlank()
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             SpringyLiquidButton(
                                 onClick = {
-                                    if (customer.phone.isNotBlank()) {
-                                        val intent = Intent(Intent.ACTION_DIAL).apply {
-                                            data = Uri.parse("tel:${Uri.encode(customer.phone)}")
+                                    IntentHelpers.safeLaunchDialer(
+                                        context = context,
+                                        rawPhone = customer.phone,
+                                        onUnavailable = {
+                                            onErrorMessage(
+                                                if (strings.isBn) "⚠️ ফোন নম্বর নেই বা ডায়ালার অ্যাপ পাওয়া যায়নি"
+                                                else "⚠️ No phone number or dialer unavailable"
+                                            )
                                         }
-                                        context.startActivity(intent)
-                                    }
+                                    )
                                 },
-                                accentColor = TallyEmeraldGreen,
-                                secondaryColor = Color(0xFF007E33),
+                                accentColor = if (hasPhone) TallyEmeraldGreen else MaterialTheme.colorScheme.surfaceVariant,
+                                secondaryColor = if (hasPhone) Color(0xFF059669) else MaterialTheme.colorScheme.surfaceVariant,
                                 modifier = Modifier.weight(1f),
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                                 testTag = "detail_direct_dial_button"
@@ -700,6 +752,30 @@ fun CustomerDetailScreen(
                                 )
                             }
                         }
+
+                        SpringyLiquidButton(
+                            onClick = onOpenPartySync,
+                            accentColor = if (customer.sharedLinkStatus == "LINKED") TallyEmeraldGreen else TallyCyanRefraction,
+                            secondaryColor = if (customer.sharedLinkStatus == "LINKED") Color(0xFF059669) else Color(0xFF0077B6),
+                            modifier = Modifier.fillMaxWidth(),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                            testTag = "detail_party_sync_button"
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Link,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = when (customer.sharedLinkStatus) {
+                                    "LINKED" -> if (strings.isBn) "২-ওয়ে সিঙ্ক ও লাইভ লিংক (যুক্ত)" else "Live Link & 2-Way Sync (Linked)"
+                                    else -> if (strings.isBn) "লাইভ লিংক শেয়ার / ২-ওয়ে সিঙ্ক" else "Live Link / 2-Way Sync"
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                     }
                 }
             }
@@ -722,7 +798,7 @@ fun CustomerDetailScreen(
                             Icon(
                                 imageVector = Icons.Default.ReceiptLong,
                                 contentDescription = null,
-                                tint = TallyCyanRefraction,
+                                tint = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.size(40.dp)
                             )
                             Text(
@@ -757,13 +833,20 @@ fun CustomerDetailScreen(
                         ownerPhone = ownerPhone,
                         onViewReceipt = onViewReceipt,
                         onEdit = { onEditTransaction(tx) },
-                        onDelete = { pendingDeleteTransaction = tx }
+                        onDelete = { pendingDeleteTransactionId = tx.id },
+                        onConfirmTransaction = onConfirmTransaction?.let { handler ->
+                            { confirm -> handler(tx.id, confirm) }
+                        },
+                        liveStatementUrl = customer.sharedViewToken?.takeIf { it.isNotBlank() }?.let {
+                            PartySyncService.buildStatementUrl(it)
+                        },
+                        onShareError = onErrorMessage,
+                        modifier = Modifier.animateItem()
                     )
                 }
             }
         }
 
-        // Bottom Sticky Dual Buttons: "টাকা পাব / দিয়েছি" (Debit) and "টাকা দেব / পেয়েছি" (Credit)
         LiquidGlassCard(
             useDarkGlass = useDarkGlass,
             accentTint = TallyCyanRefraction,
@@ -802,7 +885,7 @@ fun CustomerDetailScreen(
                 SpringyLiquidButton(
                     onClick = onAddCredit,
                     accentColor = TallyEmeraldGreen,
-                    secondaryColor = Color(0xFF007E33),
+                    secondaryColor = Color(0xFF059669),
                     modifier = Modifier.weight(1f),
                     testTag = "detail_add_credit_button"
                 ) {
@@ -849,29 +932,18 @@ fun CustomerDetailScreen(
     }
 
     pendingDeleteTransaction?.let { txToDelete ->
-        val txTypeName = if (txToDelete.type == "DEBIT") strings.debitShort else strings.creditShort
-        val txAmountStr = LocalizationProvider.formatAmount(txToDelete.amount, currency, strings.isBn)
-        val deleteTxTitle = if (strings.isBn) "লেনদেন মুছে ফেলবেন?" else "Delete Transaction?"
-        val deleteTxMsg = if (strings.isBn) {
-            "$txTypeName ($txAmountStr)-এর এই এন্ট্রিটি স্থায়ীভাবে মুছে ফেলতে চান? এটি অ্যাকাউন্টের মোট ব্যালেন্সে প্রভাব ফেলবে।"
-        } else {
-            "Permanently delete this $txTypeName entry of $txAmountStr? This will adjust the account balance."
-        }
-
-        ConfirmActionDialog(
-            title = deleteTxTitle,
-            message = deleteTxMsg,
-            confirmLabel = if (strings.isBn) "হ্যাঁ, মুছুন" else "Delete",
-            cancelLabel = strings.cancelButton,
-            accentColor = TallyRubyRed,
+        DeleteTransactionConfirmDialog(
+            transaction = txToDelete,
+            strings = strings,
+            currency = currency,
             useDarkGlass = useDarkGlass,
-            onConfirm = {
-                onDeleteTransaction(txToDelete.id)
-                pendingDeleteTransaction = null
-            },
-            onDismiss = { pendingDeleteTransaction = null },
             confirmTestTag = "confirm_delete_transaction_button",
-            cancelTestTag = "cancel_delete_transaction_button"
+            cancelTestTag = "cancel_delete_transaction_button",
+            onConfirmDelete = {
+                onDeleteTransaction(txToDelete.id)
+                pendingDeleteTransactionId = null
+            },
+            onDismiss = { pendingDeleteTransactionId = null }
         )
     }
 }
@@ -879,7 +951,9 @@ fun CustomerDetailScreen(
 @Composable
 private fun MiniStatBox(
     label: String,
-    value: String,
+    amount: Double,
+    currency: String,
+    isBn: Boolean,
     color: Color,
     modifier: Modifier = Modifier
 ) {
@@ -895,14 +969,15 @@ private fun MiniStatBox(
             text = label,
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
-        Text(
-            text = value,
+        AnimatedBalanceText(
+            amount = amount,
+            currencySymbol = currency,
+            useBengaliDigits = isBn,
             style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.Bold,
-            color = color,
-            maxLines = 1
+            color = color
         )
     }
 }
@@ -921,18 +996,26 @@ fun TransactionHistoryScreen(
     onOpenCustomerDetail: (Long) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var pendingDeleteTransaction by remember { mutableStateOf<TransactionEntity?>(null) }
+    var pendingDeleteTransactionId by rememberSaveable { mutableStateOf<Long?>(null) }
+    val pendingDeleteTransaction = remember(pendingDeleteTransactionId, transactionsWithCustomer) {
+        pendingDeleteTransactionId?.let { id ->
+            transactionsWithCustomer.firstOrNull { it.transaction.id == id }?.transaction
+        }
+    }
+
     val runningBalancesMap = remember(transactionsWithCustomer) {
         val byCustomer = transactionsWithCustomer.groupBy { it.transaction.customerId }
         val map = mutableMapOf<Long, Double>()
         for ((_, list) in byCustomer) {
-            val chronological = list.map { it.transaction }.sortedWith(compareBy<TransactionEntity> { it.timestamp }.thenBy { it.id })
+            val chronological = list.map { it.transaction }
+                .sortedWith(compareBy<TransactionEntity> { it.timestamp }.thenBy { it.id })
             var currentRunning = 0.0
             for (t in chronological) {
-                if (t.type == "DEBIT") {
-                    currentRunning += t.amount
-                } else {
-                    currentRunning -= t.amount
+                val normalizedType = MoneyMath.normalizeTxType(t.type)
+                if (normalizedType == "DEBIT") {
+                    currentRunning = MoneyMath.addExact(currentRunning, t.amount)
+                } else if (normalizedType == "CREDIT") {
+                    currentRunning = MoneyMath.subtractExact(currentRunning, t.amount)
                 }
                 map[t.id] = currentRunning
             }
@@ -979,7 +1062,7 @@ fun TransactionHistoryScreen(
                         Icon(
                             imageVector = Icons.Default.ReceiptLong,
                             contentDescription = null,
-                            tint = TallyCyanRefraction,
+                            tint = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(44.dp)
                         )
                         Text(
@@ -1013,37 +1096,27 @@ fun TransactionHistoryScreen(
                     ownerPhone = ownerPhone,
                     onViewReceipt = onViewReceipt,
                     onEdit = { onEditTransaction(item.transaction) },
-                    onDelete = { pendingDeleteTransaction = item.transaction },
-                    onCardClick = { onOpenCustomerDetail(item.transaction.customerId) }
+                    onDelete = { pendingDeleteTransactionId = item.transaction.id },
+                    onCardClick = { onOpenCustomerDetail(item.transaction.customerId) },
+                    modifier = Modifier.animateItem()
                 )
             }
         }
     }
 
     pendingDeleteTransaction?.let { txToDelete ->
-        val txTypeName = if (txToDelete.type == "DEBIT") strings.debitShort else strings.creditShort
-        val txAmountStr = LocalizationProvider.formatAmount(txToDelete.amount, currency, strings.isBn)
-        val deleteTxTitle = if (strings.isBn) "লেনদেন মুছে ফেলবেন?" else "Delete Transaction?"
-        val deleteTxMsg = if (strings.isBn) {
-            "$txTypeName ($txAmountStr)-এর এই এন্ট্রিটি স্থায়ীভাবে মুছে ফেলতে চান? এটি অ্যাকাউন্টের মোট ব্যালেন্সে প্রভাব ফেলবে।"
-        } else {
-            "Permanently delete this $txTypeName entry of $txAmountStr? This will adjust the account balance."
-        }
-
-        ConfirmActionDialog(
-            title = deleteTxTitle,
-            message = deleteTxMsg,
-            confirmLabel = if (strings.isBn) "হ্যাঁ, মুছুন" else "Delete",
-            cancelLabel = strings.cancelButton,
-            accentColor = TallyRubyRed,
+        DeleteTransactionConfirmDialog(
+            transaction = txToDelete,
+            strings = strings,
+            currency = currency,
             useDarkGlass = useDarkGlass,
-            onConfirm = {
-                onDeleteTransaction(txToDelete.id)
-                pendingDeleteTransaction = null
-            },
-            onDismiss = { pendingDeleteTransaction = null },
             confirmTestTag = "confirm_delete_history_transaction_button",
-            cancelTestTag = "cancel_delete_history_transaction_button"
+            cancelTestTag = "cancel_delete_history_transaction_button",
+            onConfirmDelete = {
+                onDeleteTransaction(txToDelete.id)
+                pendingDeleteTransactionId = null
+            },
+            onDismiss = { pendingDeleteTransactionId = null }
         )
     }
 }
@@ -1063,12 +1136,26 @@ fun TransactionItemGlassCard(
     onViewReceipt: (String) -> Unit,
     onEdit: (() -> Unit)? = null,
     onDelete: () -> Unit,
-    onCardClick: (() -> Unit)? = null
+    onConfirmTransaction: ((Boolean) -> Unit)? = null,
+    onCardClick: (() -> Unit)? = null,
+    onShareError: (String) -> Unit = {},
+    liveStatementUrl: String? = null,
+    modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val isDebit = transaction.type == "DEBIT"
+    val isDebit = MoneyMath.normalizeTxType(transaction.type) == "DEBIT"
     val accent = if (isDebit) TallyRubyRed else TallyEmeraldGreen
     val typeBadgeText = if (isDebit) strings.debitTitle else strings.creditTitle
+
+    val formattedTime = remember(transaction.timestamp, strings.isBn) {
+        LocalizationProvider.formatTimestamp(transaction.timestamp, strings.isBn)
+    }
+    val formattedAmount = remember(transaction.amount, currency, strings.isBn) {
+        LocalizationProvider.formatAmount(transaction.amount, currency, strings.isBn)
+    }
+    val txMethodLabel = remember(transaction.paymentMethod, strings.isBn) {
+        LocalizationProvider.paymentMethodLabel(transaction.paymentMethod, strings.isBn)
+    }
 
     LiquidGlassCard(
         useDarkGlass = useDarkGlass,
@@ -1076,14 +1163,25 @@ fun TransactionItemGlassCard(
         cornerRadius = 20.dp,
         onClick = onCardClick,
         testTag = "transaction_card_${transaction.id}",
-        modifier = Modifier.fillMaxWidth()
+        modifier = modifier.fillMaxWidth()
     ) {
-        Column(
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+                .height(IntrinsicSize.Min)
         ) {
+            Box(
+                modifier = Modifier
+                    .width(4.dp)
+                    .fillMaxHeight()
+                    .background(accent)
+            )
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -1115,7 +1213,9 @@ fun TransactionItemGlassCard(
                             Text(
                                 text = customerName,
                                 style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                         Text(
@@ -1125,10 +1225,7 @@ fun TransactionItemGlassCard(
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = LocalizationProvider.formatTimestamp(
-                                transaction.timestamp,
-                                strings.isBn
-                            ),
+                            text = formattedTime,
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -1137,40 +1234,36 @@ fun TransactionItemGlassCard(
 
                 Column(horizontalAlignment = Alignment.End) {
                     Text(
-                        text = LocalizationProvider.formatAmount(
-                            transaction.amount,
-                            currency,
-                            strings.isBn
-                        ),
+                        text = formattedAmount,
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Bold,
-                        color = accent
-                    )
-                    val txMethodLabel = LocalizationProvider.paymentMethodLabel(
-                        transaction.paymentMethod,
-                        strings.isBn
+                        color = accent,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     if (txMethodLabel.isNotBlank()) {
                         Text(
                             text = txMethodLabel,
                             style = MaterialTheme.typography.bodyMedium,
-                            color = TallyCyanRefraction
+                            color = MaterialTheme.colorScheme.primary
                         )
                     }
                 }
             }
 
-            // Running Balance after this transaction row
             if (balanceAfterTransaction != null) {
                 val balColor = when {
-                    balanceAfterTransaction > 0.001 -> TallyRubyRed
-                    balanceAfterTransaction < -0.001 -> TallyEmeraldGreen
+                    balanceAfterTransaction >= MoneyMath.BALANCE_EPSILON -> TallyRubyRed
+                    balanceAfterTransaction <= -MoneyMath.BALANCE_EPSILON -> TallyEmeraldGreen
                     else -> TallyCyanRefraction
                 }
                 val balLabel = when {
-                    balanceAfterTransaction > 0.001 -> strings.receivableBadge
-                    balanceAfterTransaction < -0.001 -> strings.payableBadge
+                    balanceAfterTransaction >= MoneyMath.BALANCE_EPSILON -> strings.receivableBadge
+                    balanceAfterTransaction <= -MoneyMath.BALANCE_EPSILON -> strings.payableBadge
                     else -> strings.settledBadge
+                }
+                val formattedBalAfter = remember(balanceAfterTransaction, currency, strings.isBn) {
+                    LocalizationProvider.formatAmount(abs(balanceAfterTransaction), currency, strings.isBn)
                 }
 
                 Row(
@@ -1192,11 +1285,7 @@ fun TransactionItemGlassCard(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Text(
-                            text = LocalizationProvider.formatAmount(
-                                abs(balanceAfterTransaction),
-                                currency,
-                                strings.isBn
-                            ),
+                            text = formattedBalAfter,
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                             color = balColor
@@ -1219,7 +1308,6 @@ fun TransactionItemGlassCard(
                 }
             }
 
-            // Category, Note & Receipt Attachment Row
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -1241,7 +1329,9 @@ fun TransactionItemGlassCard(
                                 text = transaction.category,
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurface,
-                                fontWeight = FontWeight.Medium
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
@@ -1250,7 +1340,7 @@ fun TransactionItemGlassCard(
                         IconButton(
                             onClick = { onViewReceipt(transaction.receiptUri) },
                             modifier = Modifier
-                                .size(34.dp)
+                                .size(48.dp)
                                 .clip(CircleShape)
                                 .background(TallyEmeraldGreen.copy(alpha = 0.2f))
                                 .border(1.dp, TallyEmeraldGreen.copy(alpha = 0.6f), CircleShape)
@@ -1260,7 +1350,7 @@ fun TransactionItemGlassCard(
                                 imageVector = Icons.Default.Receipt,
                                 contentDescription = strings.receiptAttachedBadge,
                                 tint = TallyEmeraldGreen,
-                                modifier = Modifier.size(16.dp)
+                                modifier = Modifier.size(18.dp)
                             )
                         }
                     }
@@ -1268,7 +1358,7 @@ fun TransactionItemGlassCard(
 
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     IconButton(
                         onClick = {
@@ -1281,18 +1371,24 @@ fun TransactionItemGlassCard(
                                 currency = currency,
                                 strings = strings,
                                 businessName = businessName,
-                                ownerPhone = ownerPhone
+                                ownerPhone = ownerPhone,
+                                liveStatementUrl = liveStatementUrl,
+                                onUnavailable = {
+                                    onShareError(
+                                        if (strings.isBn) "শেয়ার অ্যাপ পাওয়া যায়নি" else "No sharing app available"
+                                    )
+                                }
                             )
                         },
                         modifier = Modifier
-                            .size(34.dp)
+                            .size(48.dp)
                             .testTag("share_transaction_button_${transaction.id}")
                     ) {
                         Icon(
                             imageVector = Icons.Default.Share,
                             contentDescription = if (strings.isBn) "হোয়াটসঅ্যাপে শেয়ার করুন" else "Share on WhatsApp",
-                            tint = Color(0xFF25D366),
-                            modifier = Modifier.size(18.dp)
+                            tint = Color(0xFF16A34A),
+                            modifier = Modifier.size(20.dp)
                         )
                     }
 
@@ -1300,14 +1396,14 @@ fun TransactionItemGlassCard(
                         IconButton(
                             onClick = onEdit,
                             modifier = Modifier
-                                .size(34.dp)
+                                .size(48.dp)
                                 .testTag("edit_transaction_button_${transaction.id}")
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Edit,
                                 contentDescription = if (strings.isBn) "এডিট করুন" else "Edit",
-                                tint = TallyCyanRefraction,
-                                modifier = Modifier.size(18.dp)
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp)
                             )
                         }
                     }
@@ -1315,14 +1411,14 @@ fun TransactionItemGlassCard(
                     IconButton(
                         onClick = onDelete,
                         modifier = Modifier
-                            .size(34.dp)
+                            .size(48.dp)
                             .testTag("delete_transaction_button_${transaction.id}")
                     ) {
                         Icon(
                             imageVector = Icons.Default.DeleteOutline,
                             contentDescription = strings.deleteButton,
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(20.dp)
                         )
                     }
                 }
@@ -1335,6 +1431,67 @@ fun TransactionItemGlassCard(
                     color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.88f)
                 )
             }
+
+            if (transaction.syncStatus != "LOCAL") {
+                val (badgeLabel, badgeColor) = when (transaction.syncStatus) {
+                    "CONFIRMED" -> (if (strings.isBn) "✓ দুই পক্ষ কনফার্ম করেছে" else "✓ Confirmed") to TallyEmeraldGreen
+                    "DISPUTED" -> (if (strings.isBn) "! আপত্তি জানানো হয়েছে" else "! Disputed") to TallyRubyRed
+                    else -> (if (strings.isBn) "অপেক্ষমান কনফার্মেশন" else "Pending Confirmation") to TallyGoldAccent
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(badgeColor.copy(alpha = 0.14f))
+                            .border(0.8.dp, badgeColor.copy(alpha = 0.45f), RoundedCornerShape(50))
+                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = badgeLabel,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = badgeColor,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    if (transaction.syncStatus == "PENDING" && transaction.addedByRemote && onConfirmTransaction != null) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            SpringyLiquidButton(
+                                onClick = { onConfirmTransaction(true) },
+                                accentColor = TallyEmeraldGreen,
+                                secondaryColor = Color(0xFF059669),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Icon(imageVector = Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(14.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = if (strings.isBn) "কনফার্ম" else "Confirm",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            SpringyLiquidButton(
+                                onClick = { onConfirmTransaction(false) },
+                                accentColor = TallyRubyRed,
+                                secondaryColor = Color(0xFFB71C1C),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Icon(imageVector = Icons.Default.Close, contentDescription = null, modifier = Modifier.size(14.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = if (strings.isBn) "আপত্তি" else "Dispute",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
         }
     }
 }

@@ -3,7 +3,6 @@ package com.example.ui
 import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.hardware.biometrics.BiometricManager
 import android.hardware.biometrics.BiometricPrompt
 import android.os.Build
@@ -31,13 +30,12 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Fingerprint
-import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -64,26 +62,19 @@ object BiometricAuthHelper {
 
     fun isDeviceSecureOrBiometricAvailable(context: Context): Boolean {
         val keyguardManager = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
-        val isDeviceSecure = keyguardManager?.isDeviceSecure == true
-        if (isDeviceSecure) return true
+        if (keyguardManager?.isDeviceSecure == true) return true
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val bm = context.getSystemService(BiometricManager::class.java)
             if (bm != null) {
-                val res = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    bm.canAuthenticate(
-                        BiometricManager.Authenticators.BIOMETRIC_STRONG or
-                            BiometricManager.Authenticators.BIOMETRIC_WEAK or
-                            BiometricManager.Authenticators.DEVICE_CREDENTIAL
-                    )
-                } else {
-                    @Suppress("DEPRECATION")
-                    bm.canAuthenticate()
-                }
+                val res = bm.canAuthenticate(
+                    BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                        BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                )
                 if (res == BiometricManager.BIOMETRIC_SUCCESS) return true
             }
         }
-        return context.packageManager.hasSystemFeature(PackageManager.FEATURE_FINGERPRINT)
+        return false
     }
 
     @Suppress("DEPRECATION")
@@ -93,17 +84,32 @@ object BiometricAuthHelper {
         onSuccess: () -> Unit,
         onError: (String) -> Unit,
         onLaunchKeyguardCredentialIntent: ((Intent) -> Unit)? = null
-    ) {
+    ): CancellationSignal? {
         val title = if (isBn) "TK Pro বায়োমেট্রিক লগইন" else "TK Pro Biometric Unlock"
         val subtitle = if (isBn) {
-            "আপনার হিসাব খাতা আনলক করতে ফিঙ্গারপ্রিন্ট, ফেস বা পিন ব্যবহার করুন"
+            "আপনার হিসাব খাতা আনলক করতে ফিঙ্গারপ্রিন্ট বা স্ক্রিন লক পিন ব্যবহার করুন"
         } else {
-            "Use your fingerprint, face, or screen lock PIN to unlock your ledger"
+            "Use your fingerprint or screen lock PIN to unlock your ledger"
         }
         val cancelText = if (isBn) "বাতিল" else "Cancel"
+        val noSecurityMsg = if (isBn) {
+            "ডিভাইসে কোনো স্ক্রিন লক (PIN/প্যাটার্ন/বায়োমেট্রিক) সেট করা নেই। আনলক করতে আগে ফোনের Settings-এ স্ক্রিন লক চালু করুন।"
+        } else {
+            "No device screen lock (PIN, pattern, or strong biometric) is configured. Enable a screen lock in Android Settings to unlock."
+        }
+        val genericFailMsg = if (isBn) {
+            "যাচাইকরণ সম্পন্ন হয়নি। আবার চেষ্টা করুন।"
+        } else {
+            "Verification did not complete. Please try again."
+        }
 
         val keyguardManager = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
         val isDeviceSecure = keyguardManager?.isDeviceSecure == true
+
+        if (!isDeviceSecureOrBiometricAvailable(context)) {
+            onError(noSecurityMsg)
+            return null
+        }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             try {
@@ -113,23 +119,22 @@ object BiometricAuthHelper {
                     .setSubtitle(subtitle)
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    if (isDeviceSecure) {
-                        builder.setAllowedAuthenticators(
-                            BiometricManager.Authenticators.BIOMETRIC_STRONG or
-                                BiometricManager.Authenticators.BIOMETRIC_WEAK or
-                                BiometricManager.Authenticators.DEVICE_CREDENTIAL
-                        )
-                    } else {
-                        builder.setNegativeButton(cancelText, executor) { _, _ -> }
-                    }
+                    builder.setAllowedAuthenticators(
+                        BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                            BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                    )
                 } else if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q) {
                     if (isDeviceSecure) {
                         builder.setDeviceCredentialAllowed(true)
                     } else {
-                        builder.setNegativeButton(cancelText, executor) { _, _ -> }
+                        builder.setNegativeButton(cancelText, executor) { _, _ ->
+                            onError(genericFailMsg)
+                        }
                     }
                 } else {
-                    builder.setNegativeButton(cancelText, executor) { _, _ -> }
+                    builder.setNegativeButton(cancelText, executor) { _, _ ->
+                        onError(genericFailMsg)
+                    }
                 }
 
                 val prompt = builder.build()
@@ -145,42 +150,60 @@ object BiometricAuthHelper {
 
                         override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
                             super.onAuthenticationError(errorCode, errString)
-                            // If no biometrics or screen lock are enrolled on device/emulator, fallback to Keyguard or allow unlock
-                            if (!isDeviceSecure) {
-                                onSuccess()
-                            } else if (onLaunchKeyguardCredentialIntent != null) {
+                            val isUserCanceledOrLockout =
+                                errorCode == BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED ||
+                                    errorCode == 13 || // Negative button dismissal on OEM/androidx BiometricPrompt bridges
+                                    errorCode == BiometricPrompt.BIOMETRIC_ERROR_CANCELED ||
+                                    errorCode == BiometricPrompt.BIOMETRIC_ERROR_LOCKOUT ||
+                                    errorCode == BiometricPrompt.BIOMETRIC_ERROR_LOCKOUT_PERMANENT
+
+                            if (!isUserCanceledOrLockout &&
+                                Build.VERSION.SDK_INT < Build.VERSION_CODES.R &&
+                                isDeviceSecure &&
+                                onLaunchKeyguardCredentialIntent != null
+                            ) {
                                 val credIntent = keyguardManager?.createConfirmDeviceCredentialIntent(title, subtitle)
                                 if (credIntent != null) {
-                                    onLaunchKeyguardCredentialIntent(credIntent)
-                                } else {
-                                    onError(errString?.toString() ?: "")
+                                    try {
+                                        onLaunchKeyguardCredentialIntent(credIntent)
+                                        return
+                                    } catch (_: Exception) {
+                                    }
                                 }
-                            } else {
-                                onError(errString?.toString() ?: "")
                             }
+
+                            val message = errString?.toString()?.takeIf { it.isNotBlank() } ?: genericFailMsg
+                            onError(message)
                         }
 
                         override fun onAuthenticationFailed() {
                             super.onAuthenticationFailed()
+                            onError(
+                                if (isBn) "মেলেনি। আবার চেষ্টা করুন।" else "Not recognized. Please try again."
+                            )
                         }
                     }
                 )
-                return
+                return cancellationSignal
             } catch (_: Exception) {
-                // Fall through to KeyguardManager below
+                // Fall through to KeyguardManager credential intent only if device is secure
             }
         }
 
         if (isDeviceSecure && onLaunchKeyguardCredentialIntent != null) {
             val intent = keyguardManager?.createConfirmDeviceCredentialIntent(title, subtitle)
             if (intent != null) {
-                onLaunchKeyguardCredentialIntent(intent)
-                return
+                try {
+                    onLaunchKeyguardCredentialIntent(intent)
+                    return null
+                } catch (_: Exception) {
+                }
             }
         }
 
-        // If device has no screen lock or biometric enrolled at all (e.g. cloud emulator)
-        onSuccess()
+        // Strict fail-closed: never bypass authentication on failure
+        onError(genericFailMsg)
+        return null
     }
 }
 
@@ -189,13 +212,13 @@ fun BiometricLockScreen(
     isBn: Boolean,
     isIndividual: Boolean,
     profileName: String,
-    currencySymbol: String,
     useDarkGlass: Boolean,
     profilePhotoUri: String = "",
     onUnlocked: () -> Unit
 ) {
     val context = LocalContext.current
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var activeSignal by remember { mutableStateOf<CancellationSignal?>(null) }
 
     val credentialLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
@@ -213,7 +236,8 @@ fun BiometricLockScreen(
 
     val triggerBiometric = {
         errorMessage = null
-        BiometricAuthHelper.authenticate(
+        activeSignal?.cancel()
+        activeSignal = BiometricAuthHelper.authenticate(
             context = context,
             isBn = isBn,
             onSuccess = onUnlocked,
@@ -226,6 +250,13 @@ fun BiometricLockScreen(
                 credentialLauncher.launch(intent)
             }
         )
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            activeSignal?.cancel()
+            activeSignal = null
+        }
     }
 
     LaunchedEffect(Unit) {
@@ -257,7 +288,6 @@ fun BiometricLockScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(18.dp)
                 ) {
-                    // Glowing Avatar / Fingerprint Badge
                     Box(
                         modifier = Modifier.size(92.dp),
                         contentAlignment = Alignment.Center
@@ -308,7 +338,6 @@ fun BiometricLockScreen(
                         }
                     }
 
-                    // Security Pill
                     Row(
                         modifier = Modifier
                             .clip(RoundedCornerShape(50))

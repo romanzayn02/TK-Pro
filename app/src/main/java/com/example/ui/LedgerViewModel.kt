@@ -1,8 +1,10 @@
 package com.example.ui
 
 import android.Manifest
+import android.app.Activity
 import android.app.Application
 import android.content.Context
+import android.content.Intent
 import android.content.IntentSender
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
@@ -20,13 +22,18 @@ import com.example.data.CustomerEntity
 import com.example.data.CustomerWithBalance
 import com.example.data.GoogleDocsAuthOutcome
 import com.example.data.GoogleDocsSyncService
+import com.example.data.HttpStatusException
 import com.example.data.LedgerRepository
 import com.example.data.LedgerSummary
+import com.example.data.MoneyMath
+import com.example.data.PartyGoogleTokenResult
+import com.example.data.PartyLookupResult
+import com.example.data.PartySyncService
+import com.example.data.ShareLedgerOutcome
+import com.example.data.SharedLedgerDto
 import com.example.data.TransactionEntity
 import com.example.data.TransactionWithCustomer
-import java.io.File
-import java.io.FileOutputStream
-import kotlin.math.abs
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -36,10 +43,20 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
 
 enum class MainTab {
     DASHBOARD,
@@ -78,7 +95,8 @@ data class LedgerUiState(
     val statusBannerMessage: String? = null,
     val isSyncingGoogleDocs: Boolean = false,
     val isNetworkOnline: Boolean = true,
-    val isSyncFailedOfflineMode: Boolean = false
+    val isSyncFailedOfflineMode: Boolean = false,
+    val isBiometricUnlocked: Boolean = false
 ) {
     val isOfflineMode: Boolean
         get() = !isNetworkOnline ||
@@ -87,10 +105,47 @@ data class LedgerUiState(
                 (settings.hasPendingCloudSync || settings.lastSyncError.isNotBlank()))
 }
 
-class LedgerViewModel(application: Application) : AndroidViewModel(application) {
+data class PartySyncUiState(
+    val isSignedIn: Boolean = false,
+    val userId: String = "",
+    val email: String = "",
+    val displayName: String = "",
+    val phone: String = "",
+    val businessName: String = "",
+    val isBusy: Boolean = false,
+    val incomingRequests: List<SharedLedgerDto> = emptyList(),
+    val pendingDeepLinkInviteCode: String? = null,
+    val lastPullAtMillis: Long = 0L
+)
 
-    private val database = AppDatabase.getInstance(application)
-    private val repository = LedgerRepository(database.ledgerDao(), application)
+private data class ComputedLedgerData(
+    val settings: AppSettings,
+    val summary: LedgerSummary,
+    val customersWithBalance: List<CustomerWithBalance>,
+    val filteredCustomers: List<CustomerWithBalance>,
+    val allTransactionsWithCustomer: List<TransactionWithCustomer>,
+    val selectedCustomerId: Long?,
+    val selectedCustomerDetail: CustomerWithBalance?,
+    val selectedCustomerTransactions: List<TransactionEntity>,
+    val searchQuery: String,
+    val activeFilter: CustomerFilter
+)
+
+class LedgerViewModel(
+    application: Application,
+    private val repository: LedgerRepository
+) : AndroidViewModel(application) {
+
+    constructor(application: Application) : this(
+        application,
+        LedgerRepository(AppDatabase.getInstance(application).ledgerDao(), application)
+    )
+
+    companion object {
+        private const val MAX_JSON_IMPORT_BYTES = 10 * 1024 * 1024
+        private const val MAX_MEDIA_COPY_BYTES = 15 * 1024 * 1024
+    }
+
     private val connectivityManager =
         application.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
 
@@ -102,34 +157,83 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
     private val _isSyncingGoogleDocs = MutableStateFlow(false)
     private val _isNetworkOnline = MutableStateFlow(checkIsOnline())
     private val _isSyncFailedOfflineMode = MutableStateFlow(false)
+    private val _isBiometricUnlocked = MutableStateFlow(false)
     private val _pendingWelcomeCloudRestore = MutableStateFlow(false)
+    private val _pendingSyncAction = MutableStateFlow(GoogleDocsSyncAction.PUSH_TO_DOCS)
+    private val _pendingCustomDocId = MutableStateFlow<String?>(null)
+    private val _signedInEmail = MutableStateFlow<String?>(null)
+    private val _partySyncState = MutableStateFlow(PartySyncUiState())
+
     val statusBannerMessage: StateFlow<String?> = _statusBannerMessage.asStateFlow()
     val pendingWelcomeCloudRestore: StateFlow<Boolean> = _pendingWelcomeCloudRestore.asStateFlow()
+    val pendingSyncAction: StateFlow<GoogleDocsSyncAction> = _pendingSyncAction.asStateFlow()
+    val pendingCustomDocId: StateFlow<String?> = _pendingCustomDocId.asStateFlow()
+    val signedInEmail: StateFlow<String?> = _signedInEmail.asStateFlow()
+    val partySyncState: StateFlow<PartySyncUiState> = _partySyncState.asStateFlow()
 
+    private val syncMutex = Mutex()
+    @Volatile
     private var isAppInForeground: Boolean = true
+    @Volatile
+    private var suppressAutoLockOnce: Boolean = false
+    private val lastLocalMutationAtMillis = AtomicLong(0L)
+
     private var cloudPollingJob: Job? = null
     private var autoPushJob: Job? = null
+    private var reconnectSyncJob: Job? = null
+
+    @Volatile
     private var lastKnownRemoteDocHash: String = ""
+    @Volatile
     private var lastKnownRemoteSheetHash: String = ""
+    @Volatile
     private var lastPushedPayloadHash: String = ""
 
-    private var isMutatingOrPushing: Boolean = false
-    private var lastLocalMutationAtMillis: Long = 0L
-    val pendingDeletedCustomerIds: MutableSet<Long> = java.util.Collections.synchronizedSet(mutableSetOf<Long>())
-    val pendingDeletedTxIds: MutableSet<Long> = java.util.Collections.synchronizedSet(mutableSetOf<Long>())
-
     private fun recordLocalMutation() {
-        isMutatingOrPushing = true
-        lastLocalMutationAtMillis = System.currentTimeMillis()
+        lastLocalMutationAtMillis.set(System.currentTimeMillis())
     }
 
-    private fun computeMd5(input: String): String {
+    fun setPendingSyncTarget(action: GoogleDocsSyncAction, customDocId: String?) {
+        _pendingSyncAction.value = action
+        _pendingCustomDocId.value = customDocId
+    }
+
+    fun refreshSignedInEmail() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _signedInEmail.value = GoogleDocsSyncService.getSignedInEmail(getApplication())
+        }
+    }
+
+    fun unlockBiometric() {
+        _isBiometricUnlocked.value = true
+    }
+
+    fun lockBiometricNow() {
+        suppressAutoLockOnce = false
+        _isBiometricUnlocked.value = false
+    }
+
+    fun suppressNextAutoLock() {
+        suppressAutoLockOnce = true
+    }
+
+    private fun computeCanonicalHash(input: String): String {
         return try {
-            val md = java.security.MessageDigest.getInstance("MD5")
+            val md = MessageDigest.getInstance("SHA-256")
             val digest = md.digest(input.toByteArray(Charsets.UTF_8))
             digest.fold(StringBuilder()) { sb, b -> sb.append(String.format("%02x", b)) }.toString()
         } catch (_: Exception) {
             input.hashCode().toString()
+        }
+    }
+
+    private fun canonicalizeJsonForHash(rawJson: String): String {
+        return try {
+            val obj = org.json.JSONObject(rawJson)
+            obj.remove("exportedAt")
+            obj.toString()
+        } catch (_: Exception) {
+            rawJson
         }
     }
 
@@ -144,8 +248,18 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
     fun onAppForegroundStateChanged(isForeground: Boolean) {
         isAppInForeground = isForeground
         if (isForeground) {
+            suppressAutoLockOnce = false
             viewModelScope.launch {
                 checkForCloudChangesAndMerge()
+                if (_partySyncState.value.isSignedIn && checkIsOnline()) {
+                    pullPartySyncDelta(showBanner = false)
+                }
+            }
+        } else {
+            if (suppressAutoLockOnce) {
+                suppressAutoLockOnce = false
+            } else {
+                _isBiometricUnlocked.value = false
             }
         }
     }
@@ -155,7 +269,31 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
         cloudPollingJob = viewModelScope.launch {
             while (isActive) {
                 delay(12000L)
-                if (isAppInForeground && !_isSyncingGoogleDocs.value) {
+                if (isAppInForeground && !syncMutex.isLocked) {
+                    checkForCloudChangesAndMerge()
+                    if (_partySyncState.value.isSignedIn && checkIsOnline()) {
+                        pullPartySyncDelta(showBanner = false)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun scheduleReconnectSync() {
+        reconnectSyncJob?.cancel()
+        reconnectSyncJob = viewModelScope.launch {
+            delay(700L)
+            val latestSettings = repository.settingsFlow.first { it.isSettingsLoaded }
+            val hasCloudTarget = latestSettings.syncedGoogleDocId.isNotBlank() ||
+                latestSettings.syncedGoogleSheetId.isNotBlank()
+            if (hasCloudTarget) {
+                if (latestSettings.hasPendingCloudSync) {
+                    triggerAutoSyncGoogleDocsIfConfigured(
+                        delayMillis = 0L,
+                        notifyOnOfflineRecovery = true,
+                        forceEvenIfAutoSyncOff = true
+                    )
+                } else if (latestSettings.autoSyncGoogleDocs) {
                     checkForCloudChangesAndMerge()
                 }
             }
@@ -164,48 +302,21 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            _isNetworkOnline.value = true
-            viewModelScope.launch {
-                delay(700)
-                val latestSettings = repository.settingsFlow.first { it.isSettingsLoaded }
-                val hasCloudTarget = latestSettings.syncedGoogleDocId.isNotBlank() ||
-                    latestSettings.syncedGoogleSheetId.isNotBlank()
-                if (hasCloudTarget) {
-                    if (latestSettings.hasPendingCloudSync) {
-                        triggerAutoSyncGoogleDocsIfConfigured(
-                            delayMillis = 0L,
-                            notifyOnOfflineRecovery = true,
-                            forceEvenIfAutoSyncOff = true
-                        )
-                    } else if (latestSettings.autoSyncGoogleDocs) {
-                        checkForCloudChangesAndMerge()
-                    }
-                }
+            val online = checkIsOnline()
+            val wasOffline = !_isNetworkOnline.value
+            _isNetworkOnline.value = online
+            if (online && wasOffline) {
+                scheduleReconnectSync()
             }
         }
 
         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-            val online = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            val online = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
             val wasOffline = !_isNetworkOnline.value
             _isNetworkOnline.value = online
             if (online && wasOffline) {
-                viewModelScope.launch {
-                    delay(700)
-                    val latestSettings = repository.settingsFlow.first { it.isSettingsLoaded }
-                    val hasCloudTarget = latestSettings.syncedGoogleDocId.isNotBlank() ||
-                        latestSettings.syncedGoogleSheetId.isNotBlank()
-                    if (hasCloudTarget) {
-                        if (latestSettings.hasPendingCloudSync) {
-                            triggerAutoSyncGoogleDocsIfConfigured(
-                                delayMillis = 0L,
-                                notifyOnOfflineRecovery = true,
-                                forceEvenIfAutoSyncOff = true
-                            )
-                        } else if (latestSettings.autoSyncGoogleDocs) {
-                            checkForCloudChangesAndMerge()
-                        }
-                    }
-                }
+                scheduleReconnectSync()
             }
         }
 
@@ -220,18 +331,30 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
         } catch (_: Exception) {
         }
         viewModelScope.launch {
-            val cachedGooglePhoto = GoogleDocsSyncService.getSignedInPhotoUrl(application).orEmpty()
+            val appCtx = getApplication<Application>()
+            repository.backfillMissingUuids()
+            loadSavedPartySyncProfile(appCtx)
+            val email = withContext(Dispatchers.IO) {
+                GoogleDocsSyncService.getSignedInEmail(appCtx)
+            }
+            _signedInEmail.value = email
+
+            val cachedGooglePhoto = withContext(Dispatchers.IO) {
+                GoogleDocsSyncService.getSignedInPhotoUrl(appCtx).orEmpty()
+            }
             if (cachedGooglePhoto.isNotBlank()) {
                 repository.updateGooglePhotoUrl(cachedGooglePhoto)
             }
             val initialSettings = repository.settingsFlow.first { it.isSettingsLoaded }
-            // Silently fetch Google profile photo if signed in and online
-            if (checkIsOnline() && !GoogleDocsSyncService.getSignedInEmail(application).isNullOrBlank()) {
-                val auth = GoogleDocsSyncService.authorizeGoogleDocs(application)
+            if (checkIsOnline() && !email.isNullOrBlank()) {
+                val auth = GoogleDocsSyncService.authorizeGoogleDocs(appCtx)
                 if (auth is GoogleDocsAuthOutcome.Authorized) {
-                    val fetchedPhoto = GoogleDocsSyncService.fetchAndSaveGoogleProfilePhoto(application, auth.accessToken)
+                    val fetchedPhoto = GoogleDocsSyncService.fetchAndSaveGoogleProfilePhoto(appCtx, auth.accessToken)
                     if (!fetchedPhoto.isNullOrBlank()) {
                         repository.updateGooglePhotoUrl(fetchedPhoto)
+                    }
+                    _signedInEmail.value = withContext(Dispatchers.IO) {
+                        GoogleDocsSyncService.getSignedInEmail(appCtx)
                     }
                 }
             }
@@ -253,8 +376,10 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
             startCloudPollingLoop()
-            // Automatically scan existing customer phone numbers for contact photos if permission is already granted
-            scanExistingCustomersForContactPhotos(application, showBannerOnResult = false)
+            if (_partySyncState.value.isSignedIn && checkIsOnline()) {
+                pullPartySyncDelta(showBanner = false)
+            }
+            scanExistingCustomersForContactPhotos(appCtx, showBannerOnResult = false)
         }
     }
 
@@ -262,6 +387,8 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
         super.onCleared()
         cloudPollingJob?.cancel()
         cloudPollingJob = null
+        autoPushJob?.cancel()
+        reconnectSyncJob?.cancel()
         try {
             connectivityManager?.unregisterNetworkCallback(networkCallback)
         } catch (_: Exception) {
@@ -270,84 +397,88 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun checkIsOnline(): Boolean {
         return try {
-            val cm = connectivityManager ?: return true
+            val cm = connectivityManager ?: return false
             val activeNetwork = cm.activeNetwork ?: return false
             val caps = cm.getNetworkCapabilities(activeNetwork) ?: return false
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
         } catch (_: Exception) {
-            true
+            false
         }
     }
 
-    val uiState: StateFlow<LedgerUiState> = combine(
+    private val computedDataFlow = combine(
         repository.settingsFlow,
         repository.allCustomersFlow,
         repository.allTransactionsFlow,
         _searchQuery,
-        combine(
-            _activeFilter,
-            _currentTab,
-            _selectedCustomerId,
-            _statusBannerMessage,
-            combine(
-                _isSyncingGoogleDocs,
-                _isNetworkOnline,
-                _isSyncFailedOfflineMode
-            ) { syncing, online, syncFailedOffline ->
-                Triple(syncing, online, syncFailedOffline)
-            }
-        ) { f, t, s, msg, syncTriple ->
-            Quintuple(f, t, s, msg, syncTriple)
-        }
-    ) { settings, customers, transactions, query, quint ->
-        val (filter, tab, selectedId, bannerMsg, syncTriple) = quint
-        val (syncing, online, syncFailedOffline) = syncTriple
+        _activeFilter,
+        _selectedCustomerId
+    ) { arr ->
+        val settings = arr[0] as AppSettings
+        @Suppress("UNCHECKED_CAST")
+        val customers = arr[1] as List<CustomerEntity>
+        @Suppress("UNCHECKED_CAST")
+        val transactions = arr[2] as List<TransactionEntity>
+        val query = arr[3] as String
+        val filter = arr[4] as CustomerFilter
+        val selectedId = arr[5] as Long?
 
         val txByCustomer = transactions.groupBy { it.customerId }
         val customerMap = customers.associateBy { it.id }
 
         val customersWithBalance = customers.map { customer ->
             val cTxs = txByCustomer[customer.id].orEmpty()
-            var debit = 0.0
-            var credit = 0.0
+            val debitList = mutableListOf<Double>()
+            val creditList = mutableListOf<Double>()
             var lastTime: Long? = null
             for (tx in cTxs) {
-                if (tx.type == "DEBIT") debit += tx.amount else credit += tx.amount
+                val normalizedType = MoneyMath.normalizeTxType(tx.type)
+                if (normalizedType == "DEBIT") {
+                    debitList.add(tx.amount)
+                } else if (normalizedType == "CREDIT") {
+                    creditList.add(tx.amount)
+                }
                 if (lastTime == null || tx.timestamp > lastTime) {
                     lastTime = tx.timestamp
                 }
             }
             CustomerWithBalance(
                 customer = customer,
-                totalDebit = debit,
-                totalCredit = credit,
+                totalDebit = MoneyMath.sumExact(debitList),
+                totalCredit = MoneyMath.sumExact(creditList),
                 lastTransactionTime = lastTime ?: customer.updatedAt,
                 transactionCount = cTxs.size
             )
-        }.sortedByDescending { it.lastTransactionTime ?: it.customer.updatedAt }
+        }.sortedWith(
+            compareByDescending<CustomerWithBalance> { it.lastTransactionTime ?: it.customer.updatedAt }
+                .thenByDescending { it.customer.id }
+        )
 
-        var totalReceivable = 0.0
-        var totalPayable = 0.0
-        var totalDebitVolume = 0.0
-        var totalCreditVolume = 0.0
+        val receivableParts = mutableListOf<Double>()
+        val payableParts = mutableListOf<Double>()
+        val debitVolumeParts = mutableListOf<Double>()
+        val creditVolumeParts = mutableListOf<Double>()
 
         for (item in customersWithBalance) {
-            totalDebitVolume += item.totalDebit
-            totalCreditVolume += item.totalCredit
+            debitVolumeParts.add(item.totalDebit)
+            creditVolumeParts.add(item.totalCredit)
             val net = item.netBalance
-            if (net > 0.001) {
-                totalReceivable += net
-            } else if (net < -0.001) {
-                totalPayable += abs(net)
+            if (net >= MoneyMath.BALANCE_EPSILON) {
+                receivableParts.add(net)
+            } else if (net <= -MoneyMath.BALANCE_EPSILON) {
+                payableParts.add(abs(net))
             }
         }
 
+        val totalReceivable = MoneyMath.sumExact(receivableParts)
+        val totalPayable = MoneyMath.sumExact(payableParts)
         val summary = LedgerSummary(
             totalReceivable = totalReceivable,
             totalPayable = totalPayable,
-            netBalance = totalReceivable - totalPayable,
-            totalDebitVolume = totalDebitVolume,
-            totalCreditVolume = totalCreditVolume,
+            netBalance = MoneyMath.subtractExact(totalReceivable, totalPayable),
+            totalDebitVolume = MoneyMath.sumExact(debitVolumeParts),
+            totalCreditVolume = MoneyMath.sumExact(creditVolumeParts),
             customerCount = customers.size,
             transactionCount = transactions.size
         )
@@ -363,14 +494,14 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
             }
             val matchesFilter = when (filter) {
                 CustomerFilter.ALL -> true
-                CustomerFilter.RECEIVABLE -> item.netBalance > 0.001
-                CustomerFilter.PAYABLE -> item.netBalance < -0.001
+                CustomerFilter.RECEIVABLE -> item.netBalance >= MoneyMath.BALANCE_EPSILON
+                CustomerFilter.PAYABLE -> item.netBalance <= -MoneyMath.BALANCE_EPSILON
                 CustomerFilter.SUPPLIER -> item.customer.partyType == "SUPPLIER"
             }
             matchesQuery && matchesFilter
         }
 
-        val isBnFallback = settings.language != "EN"
+        val isBnFallback = !settings.language.equals("EN", ignoreCase = true)
         val isIndFallback = settings.accountType.equals("INDIVIDUAL", ignoreCase = true)
         val unknownPartyFallback = if (isBnFallback) {
             if (isIndFallback) "অজানা হিসাব" else "অজানা কাস্টমার"
@@ -390,10 +521,13 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
             customersWithBalance.find { it.customer.id == id }
         }
         val selectedTxs = selectedId?.let { id ->
-            txByCustomer[id].orEmpty().sortedByDescending { it.timestamp }
+            txByCustomer[id].orEmpty().sortedWith(
+                compareByDescending<TransactionEntity> { it.timestamp }
+                    .thenByDescending { it.id }
+            )
         }.orEmpty()
 
-        LedgerUiState(
+        ComputedLedgerData(
             settings = settings,
             summary = summary,
             customersWithBalance = customersWithBalance,
@@ -403,12 +537,44 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
             selectedCustomerDetail = selectedDetail,
             selectedCustomerTransactions = selectedTxs,
             searchQuery = query,
-            activeFilter = filter,
+            activeFilter = filter
+        )
+    }.flowOn(Dispatchers.Default)
+
+    val uiState: StateFlow<LedgerUiState> = combine(
+        computedDataFlow,
+        _currentTab,
+        _statusBannerMessage,
+        _isSyncingGoogleDocs,
+        _isNetworkOnline,
+        _isSyncFailedOfflineMode,
+        _isBiometricUnlocked
+    ) { arr ->
+        val computed = arr[0] as ComputedLedgerData
+        val tab = arr[1] as MainTab
+        val bannerMsg = arr[2] as String?
+        val syncing = arr[3] as Boolean
+        val online = arr[4] as Boolean
+        val syncFailedOffline = arr[5] as Boolean
+        val biometricUnlocked = arr[6] as Boolean
+
+        LedgerUiState(
+            settings = computed.settings,
+            summary = computed.summary,
+            customersWithBalance = computed.customersWithBalance,
+            filteredCustomers = computed.filteredCustomers,
+            allTransactionsWithCustomer = computed.allTransactionsWithCustomer,
+            selectedCustomerId = computed.selectedCustomerId,
+            selectedCustomerDetail = computed.selectedCustomerDetail,
+            selectedCustomerTransactions = computed.selectedCustomerTransactions,
+            searchQuery = computed.searchQuery,
+            activeFilter = computed.activeFilter,
             currentTab = tab,
             statusBannerMessage = bannerMsg,
             isSyncingGoogleDocs = syncing,
             isNetworkOnline = online,
-            isSyncFailedOfflineMode = syncFailedOffline
+            isSyncFailedOfflineMode = syncFailedOffline,
+            isBiometricUnlocked = biometricUnlocked
         )
     }.stateIn(
         scope = viewModelScope,
@@ -445,6 +611,10 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
         _statusBannerMessage.value = message
     }
 
+    private suspend fun currentSettingsSnapshot(): AppSettings {
+        return repository.settingsFlow.first { it.isSettingsLoaded }
+    }
+
     fun addCustomer(
         name: String,
         phone: String,
@@ -465,7 +635,7 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
             0xFF8B5CF6,
             0xFF2563EB
         )
-        val color = palette[abs(name.hashCode()) % palette.size]
+        val color = palette[Math.floorMod(name.hashCode(), palette.size)]
         viewModelScope.launch {
             val appCtx = getApplication<Application>()
             val resolvedPhoto = if (!photoUri.isNullOrBlank()) {
@@ -473,39 +643,22 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
             } else {
                 lookupAndSaveContactPhotoForPhone(appCtx, phone, "customer_new")
             }
-            val newId = repository.addCustomer(
+            val currentSettings = currentSettingsSnapshot()
+            val isBn = !currentSettings.language.equals("EN", ignoreCase = true)
+            val safeDebit = if (MoneyMath.isValidPositiveAmount(openingDebit)) openingDebit else 0.0
+            val safeCredit = if (MoneyMath.isValidPositiveAmount(openingCredit)) openingCredit else 0.0
+            val newId = repository.addCustomerWithOpeningTransactions(
                 name = name,
                 phone = phone,
                 partyType = partyType,
                 address = address,
                 avatarColorHex = color,
-                photoUri = resolvedPhoto
+                photoUri = resolvedPhoto,
+                openingDebit = safeDebit,
+                openingCredit = safeCredit,
+                openingCategory = if (isBn) "প্রারম্ভিক জের" else "Opening Balance",
+                openingNote = if (isBn) "প্রারম্ভিক জের" else "Opening Balance"
             )
-            val currentSettings = uiState.value.settings
-            val isBn = currentSettings.language != "EN"
-            val isInd = currentSettings.accountType.equals("INDIVIDUAL", ignoreCase = true)
-            if (openingDebit > 0.0) {
-                repository.addTransaction(
-                    customerId = newId,
-                    type = "DEBIT",
-                    amount = openingDebit,
-                    category = if (isBn) "প্রারম্ভিক জের" else "Opening Balance",
-                    paymentMethod = "",
-                    note = if (isBn) "প্রারম্ভিক জের (টাকা পাব / দিয়েছি)" else "Opening Balance (Debit)",
-                    receiptUri = null
-                )
-            }
-            if (openingCredit > 0.0) {
-                repository.addTransaction(
-                    customerId = newId,
-                    type = "CREDIT",
-                    amount = openingCredit,
-                    category = if (isBn) "প্রারম্ভিক জের" else "Opening Balance",
-                    paymentMethod = "",
-                    note = if (isBn) "প্রারম্ভিক জের (টাকা দেব / পেয়েছি)" else "Opening Balance (Credit)",
-                    receiptUri = null
-                )
-            }
             _statusBannerMessage.value = if (isBn) {
                 "✅ ${name.trim()} খাতায় যুক্ত হয়েছে"
             } else {
@@ -516,17 +669,27 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun updateCustomerPhoto(context: Context, customerId: Long, sourceUri: Uri?) {
+    fun updateCustomerPhoto(customerId: Long, sourceUri: Uri?) {
+        updateCustomerPhoto(getApplication<Application>(), customerId, sourceUri)
+    }
+
+    fun updateCustomerPhoto(@Suppress("UNUSED_PARAMETER") context: Context, customerId: Long, sourceUri: Uri?) {
         recordLocalMutation()
         viewModelScope.launch {
+            val appCtx = getApplication<Application>()
             val savedPath = if (sourceUri != null) {
-                copyAvatarToInternalStorage(context, sourceUri, "customer_$customerId")
+                copyAvatarToInternalStorage(appCtx, sourceUri, "customer_$customerId")
             } else {
                 null
             }
+            if (sourceUri != null && savedPath == null) {
+                val isBn = !currentSettingsSnapshot().language.equals("EN", ignoreCase = true)
+                _statusBannerMessage.value = if (isBn) "⚠️ ছবিটি পড়া যায়নি" else "⚠️ Could not read selected image"
+                return@launch
+            }
             repository.updateCustomerPhoto(customerId, savedPath)
-            val currentSettings = uiState.value.settings
-            val isBn = currentSettings.language != "EN"
+            val currentSettings = currentSettingsSnapshot()
+            val isBn = !currentSettings.language.equals("EN", ignoreCase = true)
             val isInd = currentSettings.accountType.equals("INDIVIDUAL", ignoreCase = true)
             _statusBannerMessage.value = if (savedPath != null) {
                 if (isBn) {
@@ -544,19 +707,31 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun updateOwnerProfilePhoto(context: Context, sourceUri: Uri?) {
+    fun updateOwnerProfilePhoto(sourceUri: Uri?) {
+        updateOwnerProfilePhoto(getApplication<Application>(), sourceUri)
+    }
+
+    fun updateOwnerProfilePhoto(@Suppress("UNUSED_PARAMETER") context: Context, sourceUri: Uri?) {
         viewModelScope.launch {
+            val appCtx = getApplication<Application>()
             val savedPath = if (sourceUri != null) {
-                copyAvatarToInternalStorage(context, sourceUri, "owner_profile").orEmpty()
+                val copied = copyAvatarToInternalStorage(appCtx, sourceUri, "owner_profile")
+                if (copied == null) {
+                    val isBn = !currentSettingsSnapshot().language.equals("EN", ignoreCase = true)
+                    _statusBannerMessage.value = if (isBn) "⚠️ ছবিটি পড়া যায়নি" else "⚠️ Could not read selected image"
+                    return@launch
+                }
+                copied
             } else {
                 ""
             }
             repository.updateOwnerProfilePhoto(savedPath)
-            val isBn = uiState.value.settings.language != "EN"
+            val currentSettings = currentSettingsSnapshot()
+            val isBn = !currentSettings.language.equals("EN", ignoreCase = true)
             _statusBannerMessage.value = if (savedPath.isNotBlank()) {
                 if (isBn) "✅ প্রোফাইল ছবি সেভ হয়েছে (শুধুমাত্র এই ডিভাইসে)" else "✅ Profile photo saved on device"
             } else {
-                val hasGooglePhoto = uiState.value.settings.googlePhotoUrl.isNotBlank()
+                val hasGooglePhoto = currentSettings.googlePhotoUrl.isNotBlank()
                 if (hasGooglePhoto) {
                     if (isBn) "✅ ডিফল্ট Google প্রোফাইল ছবি সেট করা হয়েছে" else "✅ Reset to default Google profile photo"
                 } else {
@@ -568,14 +743,13 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
 
     fun deleteCustomer(customerId: Long) {
         recordLocalMutation()
-        pendingDeletedCustomerIds.add(customerId)
         viewModelScope.launch {
             repository.deleteCustomer(customerId)
             if (_selectedCustomerId.value == customerId) {
                 _selectedCustomerId.value = null
             }
-            val currentSettings = uiState.value.settings
-            val isBn = currentSettings.language != "EN"
+            val currentSettings = currentSettingsSnapshot()
+            val isBn = !currentSettings.language.equals("EN", ignoreCase = true)
             val isInd = currentSettings.accountType.equals("INDIVIDUAL", ignoreCase = true)
             _statusBannerMessage.value = if (isBn) {
                 if (isInd) "হিসাবটি মুছে ফেলা হয়েছে" else "কাস্টমার হিসাব মুছে ফেলা হয়েছে"
@@ -596,29 +770,39 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
         receiptUri: String?,
         timestamp: Long = System.currentTimeMillis()
     ) {
-        if (amount <= 0.0) return
+        val normalizedType = MoneyMath.normalizeTxType(type) ?: return
+        if (!MoneyMath.isValidPositiveAmount(amount)) return
         recordLocalMutation()
         viewModelScope.launch {
-            repository.addTransaction(
+            val savedTxId = repository.addTransaction(
                 customerId = customerId,
-                type = type,
-                amount = amount,
+                type = normalizedType,
+                amount = MoneyMath.roundCurrency(amount),
                 category = category,
                 paymentMethod = paymentMethod,
                 note = note,
                 receiptUri = receiptUri,
                 timestamp = timestamp
             )
-            val isBn = uiState.value.settings.language != "EN"
+            val isBn = !currentSettingsSnapshot().language.equals("EN", ignoreCase = true)
             val label = if (isBn) {
-                if (type == "DEBIT") "টাকা পাব / দিয়েছি" else "টাকা দেব / পেয়েছি"
+                if (normalizedType == "DEBIT") "বাকি" else "জমা"
             } else {
-                if (type == "DEBIT") "Debit" else "Credit"
+                if (normalizedType == "DEBIT") "Due" else "Payment"
             }
             _statusBannerMessage.value = if (isBn) {
-                "✅ $label এন্ট্রি সফলভাবে সেভ হয়েছে"
+                "✅ $label এন্ট্রি সফলভাবে সংরক্ষিত হয়েছে"
             } else {
-                "✅ $label entry saved successfully"
+                "✅ $label entry saved"
+            }
+            val customer = repository.getCustomerByIdSnapshot(customerId)
+            val savedTx = repository.getTransactionByIdSnapshot(savedTxId)
+            if (customer?.sharedLedgerId != null && savedTx != null &&
+                _partySyncState.value.isSignedIn && checkIsOnline()
+            ) {
+                launch {
+                    pushSingleTransactionToPartySync(customer.sharedLedgerId, savedTx, isDeleted = false)
+                }
             }
             triggerAutoSyncGoogleDocsIfConfigured()
         }
@@ -635,62 +819,84 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
         receiptUri: String?,
         timestamp: Long
     ) {
-        if (amount <= 0.0) return
+        val normalizedType = MoneyMath.normalizeTxType(type) ?: return
+        if (!MoneyMath.isValidPositiveAmount(amount)) return
         recordLocalMutation()
         viewModelScope.launch {
             repository.updateTransaction(
                 transactionId = transactionId,
                 customerId = customerId,
-                type = type,
-                amount = amount,
+                type = normalizedType,
+                amount = MoneyMath.roundCurrency(amount),
                 category = category,
                 paymentMethod = paymentMethod,
                 note = note,
                 receiptUri = receiptUri,
                 timestamp = timestamp
             )
-            val isBn = uiState.value.settings.language != "EN"
+            val isBn = !currentSettingsSnapshot().language.equals("EN", ignoreCase = true)
             _statusBannerMessage.value = if (isBn) {
-                "✅ লেনদেন সফলভাবে আপডেট হয়েছে"
+                "✅ লেনদেন হালনাগাদ করা হয়েছে"
             } else {
-                "✅ Transaction updated successfully"
+                "✅ Entry updated"
+            }
+            val customer = repository.getCustomerByIdSnapshot(customerId)
+            val updatedTx = repository.getTransactionByIdSnapshot(transactionId)
+            if (customer?.sharedLedgerId != null && updatedTx != null &&
+                _partySyncState.value.isSignedIn && checkIsOnline()
+            ) {
+                launch {
+                    pushSingleTransactionToPartySync(customer.sharedLedgerId, updatedTx, isDeleted = false)
+                }
             }
             triggerAutoSyncGoogleDocsIfConfigured()
         }
     }
 
     fun switchGoogleAccountForDocsSync(
-        context: Context,
+        @Suppress("UNUSED_PARAMETER") context: Context,
         action: GoogleDocsSyncAction,
         customDocIdInput: String?,
-        onLaunchSignInIntent: (android.content.Intent, GoogleDocsSyncAction, String?) -> Unit
+        onLaunchSignInIntent: (Intent, GoogleDocsSyncAction, String?) -> Unit
     ) {
+        setPendingSyncTarget(action, customDocIdInput)
+        suppressNextAutoLock()
         viewModelScope.launch {
+            val appCtx = getApplication<Application>()
             repository.updateGooglePhotoUrl("")
-            val intent = GoogleDocsSyncService.signOutAndBuildSignInIntent(context)
+            _signedInEmail.value = null
+            val intent = GoogleDocsSyncService.signOutAndBuildSignInIntent(appCtx)
             onLaunchSignInIntent(intent, action, customDocIdInput)
         }
     }
 
     fun deleteTransaction(transactionId: Long) {
         recordLocalMutation()
-        pendingDeletedTxIds.add(transactionId)
         viewModelScope.launch {
+            val existingTx = repository.getTransactionByIdSnapshot(transactionId)
+            val customer = existingTx?.let { repository.getCustomerByIdSnapshot(it.customerId) }
             repository.deleteTransaction(transactionId)
-            val isBn = uiState.value.settings.language != "EN"
+            val isBn = !currentSettingsSnapshot().language.equals("EN", ignoreCase = true)
             _statusBannerMessage.value = if (isBn) {
-                "লেনদেনটি মুছে ফেলা হয়েছে"
+                "🗑️ লেনদেনটি মুছে ফেলা হয়েছে"
             } else {
-                "Transaction deleted"
+                "🗑️ Entry deleted"
+            }
+            if (customer?.sharedLedgerId != null && existingTx != null &&
+                !existingTx.addedByRemote && _partySyncState.value.isSignedIn && checkIsOnline()
+            ) {
+                launch {
+                    pushSingleTransactionToPartySync(customer.sharedLedgerId, existingTx, isDeleted = true)
+                }
             }
             triggerAutoSyncGoogleDocsIfConfigured()
         }
     }
 
     fun toggleLanguage() {
-        val current = uiState.value.settings.language
-        val next = if (current == "BN") "EN" else "BN"
         viewModelScope.launch {
+            val current = currentSettingsSnapshot().language
+            val next = if (current.equals("BN", ignoreCase = true)) "EN" else "BN"
             repository.updateLanguage(next)
         }
     }
@@ -716,7 +922,7 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
         recordLocalMutation()
         viewModelScope.launch {
             repository.updateBusinessSettings(businessName, ownerPhone, currencySymbol, accountType)
-            val isBn = uiState.value.settings.language != "EN"
+            val isBn = !currentSettingsSnapshot().language.equals("EN", ignoreCase = true)
             _statusBannerMessage.value = if (isBn) {
                 "✅ প্রোফাইল তথ্য ও কারেন্সি আপডেট করা হয়েছে"
             } else {
@@ -729,7 +935,7 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
     fun setAccountType(accountType: String) {
         viewModelScope.launch {
             repository.updateAccountType(accountType)
-            val isBn = uiState.value.settings.language != "EN"
+            val isBn = !currentSettingsSnapshot().language.equals("EN", ignoreCase = true)
             val isInd = accountType.equals("INDIVIDUAL", ignoreCase = true)
             _statusBannerMessage.value = if (isBn) {
                 if (isInd) "✅ ব্যক্তিগত (Individual) খাতা মোড চালু হয়েছে" else "✅ ব্যবসা (Business) খাতা মোড চালু হয়েছে"
@@ -742,7 +948,10 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
     fun setBiometricLockEnabled(enabled: Boolean) {
         viewModelScope.launch {
             repository.setBiometricLockEnabled(enabled)
-            val isBn = uiState.value.settings.language != "EN"
+            if (enabled) {
+                _isBiometricUnlocked.value = true
+            }
+            val isBn = !currentSettingsSnapshot().language.equals("EN", ignoreCase = true)
             _statusBannerMessage.value = if (enabled) {
                 if (isBn) "🔒 বায়োমেট্রিক লগইন চালু করা হয়েছে" else "🔒 Biometric App Lock enabled"
             } else {
@@ -772,27 +981,39 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
                 accountType = accountType
             )
             if (firstCustomerName.isNotBlank()) {
-                addCustomer(
+                val appCtx = getApplication<Application>()
+                val resolvedPhoto = lookupAndSaveContactPhotoForPhone(appCtx, firstCustomerPhone, "customer_new")
+                val isBn = !language.equals("EN", ignoreCase = true)
+                val safeDebit = if (MoneyMath.isValidPositiveAmount(firstCustomerOpeningDebit)) firstCustomerOpeningDebit else 0.0
+                val safeCredit = if (MoneyMath.isValidPositiveAmount(firstCustomerOpeningCredit)) firstCustomerOpeningCredit else 0.0
+                val palette = listOf(0xFF0284C7, 0xFFE11D48, 0xFF10B981, 0xFFD97706, 0xFF8B5CF6, 0xFF2563EB)
+                val color = palette[Math.floorMod(firstCustomerName.trim().hashCode(), palette.size)]
+                repository.addCustomerWithOpeningTransactions(
                     name = firstCustomerName.trim(),
                     phone = firstCustomerPhone.trim(),
                     partyType = firstCustomerPartyType,
                     address = "",
-                    openingDebit = firstCustomerOpeningDebit,
-                    openingCredit = firstCustomerOpeningCredit
+                    avatarColorHex = color,
+                    photoUri = resolvedPhoto,
+                    openingDebit = safeDebit,
+                    openingCredit = safeCredit,
+                    openingCategory = if (isBn) "প্রারম্ভিক জের" else "Opening Balance",
+                    openingNote = if (isBn) "প্রারম্ভিক জের" else "Opening Balance"
                 )
+                triggerAutoSyncGoogleDocsIfConfigured()
             }
         }
     }
 
     fun addCustomCategory(category: String) {
         viewModelScope.launch {
-            repository.addCustomCategory(category, uiState.value.settings.customCategories)
+            repository.addCustomCategory(category)
         }
     }
 
     fun removeCustomCategory(category: String) {
         viewModelScope.launch {
-            repository.removeCustomCategory(category, uiState.value.settings.customCategories)
+            repository.removeCustomCategory(category)
         }
     }
 
@@ -829,8 +1050,16 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
     fun updateCustomGoogleDocId(docIdOrUrl: String) {
         val cleanId = GoogleDocsSyncService.extractDocIdFromInput(docIdOrUrl)
         viewModelScope.launch {
+            val isBn = !currentSettingsSnapshot().language.equals("EN", ignoreCase = true)
+            if (docIdOrUrl.isNotBlank() && cleanId.isEmpty()) {
+                _statusBannerMessage.value = if (isBn) {
+                    "⚠️ সঠিক Google Doc লিংক বা ID দিন"
+                } else {
+                    "⚠️ Please enter a valid Google Doc link or ID"
+                }
+                return@launch
+            }
             repository.updateGoogleDocsSyncInfo(cleanId, syncedAtMillis = 0L)
-            val isBn = uiState.value.settings.language != "EN"
             _statusBannerMessage.value = if (isBn) {
                 "✅ Google Doc লিংক যুক্ত হয়েছে"
             } else {
@@ -839,69 +1068,127 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    /**
-     * Initiates live Google Docs sync (Push or Pull). If the user has not yet authorized Google Docs
-     * scopes on this device, calls [onNeedsConsent] or [onNeedsSignInIntent].
-     */
     fun performGoogleDocsSync(
-        context: Context,
+        @Suppress("UNUSED_PARAMETER") context: Context,
         action: GoogleDocsSyncAction,
         customDocIdInput: String? = null,
         onNeedsConsent: (IntentSender, GoogleDocsSyncAction, String?) -> Unit,
-        onNeedsSignInIntent: (android.content.Intent, GoogleDocsSyncAction, String?) -> Unit = { _, _, _ -> }
+        onNeedsSignInIntent: (Intent, GoogleDocsSyncAction, String?) -> Unit = { _, _, _ -> }
     ) {
+        setPendingSyncTarget(action, customDocIdInput)
         viewModelScope.launch {
-            _isSyncingGoogleDocs.value = true
-            handleAuthOutcome(
-                authOutcome = GoogleDocsSyncService.authorizeGoogleDocs(context),
-                action = action,
-                customDocIdInput = customDocIdInput,
-                onNeedsConsent = onNeedsConsent,
-                onNeedsSignInIntent = onNeedsSignInIntent
-            )
+            val appCtx = getApplication<Application>()
+            syncMutex.withLock {
+                _isSyncingGoogleDocs.value = true
+                try {
+                    handleAuthOutcome(
+                        authOutcome = GoogleDocsSyncService.authorizeGoogleDocs(appCtx),
+                        action = action,
+                        customDocIdInput = customDocIdInput,
+                        onNeedsConsent = { sender, act, doc ->
+                            suppressNextAutoLock()
+                            onNeedsConsent(sender, act, doc)
+                        },
+                        onNeedsSignInIntent = { intent, act, doc ->
+                            suppressNextAutoLock()
+                            onNeedsSignInIntent(intent, act, doc)
+                        }
+                    )
+                } finally {
+                    _isSyncingGoogleDocs.value = false
+                }
+            }
         }
     }
 
     fun onGoogleDocsConsentResult(
-        context: Context,
-        intent: android.content.Intent?,
+        @Suppress("UNUSED_PARAMETER") context: Context,
+        intent: Intent?,
         action: GoogleDocsSyncAction,
         customDocIdInput: String?,
         onNeedsConsent: (IntentSender, GoogleDocsSyncAction, String?) -> Unit = { _, _, _ -> },
-        onNeedsSignInIntent: (android.content.Intent, GoogleDocsSyncAction, String?) -> Unit
+        onNeedsSignInIntent: (Intent, GoogleDocsSyncAction, String?) -> Unit
     ) {
         viewModelScope.launch {
-            _isSyncingGoogleDocs.value = true
-            val outcome = GoogleDocsSyncService.extractTokenFromResolution(context, intent)
-            handleAuthOutcome(
-                authOutcome = outcome,
-                action = action,
-                customDocIdInput = customDocIdInput,
-                onNeedsConsent = onNeedsConsent,
-                onNeedsSignInIntent = onNeedsSignInIntent
-            )
+            val appCtx = getApplication<Application>()
+            syncMutex.withLock {
+                _isSyncingGoogleDocs.value = true
+                try {
+                    val outcome = GoogleDocsSyncService.extractTokenFromResolution(appCtx, intent)
+                    handleAuthOutcome(
+                        authOutcome = outcome,
+                        action = action,
+                        customDocIdInput = customDocIdInput,
+                        onNeedsConsent = { sender, act, doc ->
+                            suppressNextAutoLock()
+                            onNeedsConsent(sender, act, doc)
+                        },
+                        onNeedsSignInIntent = { siIntent, act, doc ->
+                            suppressNextAutoLock()
+                            onNeedsSignInIntent(siIntent, act, doc)
+                        }
+                    )
+                } finally {
+                    _isSyncingGoogleDocs.value = false
+                }
+            }
         }
     }
 
     fun onGoogleSignInActivityResult(
-        context: Context,
-        intent: android.content.Intent?,
+        @Suppress("UNUSED_PARAMETER") context: Context,
+        intent: Intent?,
         action: GoogleDocsSyncAction,
         customDocIdInput: String?,
+        resultCode: Int = Activity.RESULT_OK,
         onNeedsConsent: (IntentSender, GoogleDocsSyncAction, String?) -> Unit = { _, _, _ -> },
-        onNeedsSignInIntent: (android.content.Intent, GoogleDocsSyncAction, String?) -> Unit
+        onNeedsSignInIntent: (Intent, GoogleDocsSyncAction, String?) -> Unit
     ) {
         viewModelScope.launch {
-            _isSyncingGoogleDocs.value = true
-            val outcome = GoogleDocsSyncService.extractTokenFromGoogleSignInIntent(context, intent)
-            handleAuthOutcome(
-                authOutcome = outcome,
-                action = action,
-                customDocIdInput = customDocIdInput,
-                onNeedsConsent = onNeedsConsent,
-                onNeedsSignInIntent = onNeedsSignInIntent
-            )
+            val appCtx = getApplication<Application>()
+            syncMutex.withLock {
+                _isSyncingGoogleDocs.value = true
+                try {
+                    val outcome = GoogleDocsSyncService.extractTokenFromGoogleSignInIntent(
+                        appCtx,
+                        intent,
+                        resultCode
+                    )
+                    handleAuthOutcome(
+                        authOutcome = outcome,
+                        action = action,
+                        customDocIdInput = customDocIdInput,
+                        onNeedsConsent = { sender, act, doc ->
+                            suppressNextAutoLock()
+                            onNeedsConsent(sender, act, doc)
+                        },
+                        onNeedsSignInIntent = { siIntent, act, doc ->
+                            suppressNextAutoLock()
+                            onNeedsSignInIntent(siIntent, act, doc)
+                        }
+                    )
+                } finally {
+                    _isSyncingGoogleDocs.value = false
+                }
+            }
         }
+    }
+
+    private suspend fun <T> withTokenRefresh(
+        appContext: Context,
+        initialToken: String,
+        block: suspend (String) -> Result<T>
+    ): Pair<String, Result<T>> {
+        val first = block(initialToken)
+        val err = first.exceptionOrNull()
+        if (err is HttpStatusException && err.code == 401) {
+            GoogleDocsSyncService.clearCachedToken(appContext, initialToken)
+            val refreshed = GoogleDocsSyncService.authorizeGoogleDocs(appContext)
+            if (refreshed is GoogleDocsAuthOutcome.Authorized) {
+                return refreshed.accessToken to block(refreshed.accessToken)
+            }
+        }
+        return initialToken to first
     }
 
     private suspend fun handleAuthOutcome(
@@ -909,7 +1196,7 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
         action: GoogleDocsSyncAction,
         customDocIdInput: String?,
         onNeedsConsent: (IntentSender, GoogleDocsSyncAction, String?) -> Unit,
-        onNeedsSignInIntent: (android.content.Intent, GoogleDocsSyncAction, String?) -> Unit
+        onNeedsSignInIntent: (Intent, GoogleDocsSyncAction, String?) -> Unit
     ) {
         when (authOutcome) {
             is GoogleDocsAuthOutcome.Authorized -> {
@@ -920,16 +1207,13 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
                 )
             }
             is GoogleDocsAuthOutcome.NeedsResolution -> {
-                _isSyncingGoogleDocs.value = false
                 onNeedsConsent(authOutcome.intentSender, action, customDocIdInput)
             }
             is GoogleDocsAuthOutcome.NeedsSignInIntent -> {
-                _isSyncingGoogleDocs.value = false
                 onNeedsSignInIntent(authOutcome.signInIntent, action, customDocIdInput)
             }
             is GoogleDocsAuthOutcome.Error -> {
-                _isSyncingGoogleDocs.value = false
-                val isBn = uiState.value.settings.language != "EN"
+                val isBn = !currentSettingsSnapshot().language.equals("EN", ignoreCase = true)
                 if (action == GoogleDocsSyncAction.SIGN_IN_ONLY) {
                     _statusBannerMessage.value = if (isBn) {
                         "⚠️ গুগল লগইন সম্পন্ন হয়নি: ${authOutcome.message}"
@@ -955,29 +1239,33 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
         customDocIdInput: String?
     ) {
         val appContext = getApplication<Application>()
-        // Fetch and save Google Account profile picture URL automatically whenever authorized
-        val fetchedGooglePhoto = GoogleDocsSyncService.fetchAndSaveGoogleProfilePhoto(appContext, accessToken)
+        var activeToken = accessToken
+        val fetchedGooglePhoto = GoogleDocsSyncService.fetchAndSaveGoogleProfilePhoto(appContext, activeToken)
         if (!fetchedGooglePhoto.isNullOrBlank()) {
             repository.updateGooglePhotoUrl(fetchedGooglePhoto)
         }
-        val currentSettings = repository.settingsFlow.first()
-        val isBn = currentSettings.language != "EN"
+        _signedInEmail.value = GoogleDocsSyncService.getSignedInEmail(appContext)
+        val currentSettings = currentSettingsSnapshot()
+        val isBn = !currentSettings.language.equals("EN", ignoreCase = true)
+        val tombstones = repository.getPendingDeletionTombstones()
 
         when (action) {
             GoogleDocsSyncAction.SIGN_IN_ONLY -> {
                 _isSyncFailedOfflineMode.value = false
                 repository.setPendingCloudSync(false, "")
-                val email = GoogleDocsSyncService.getSignedInEmail(appContext).orEmpty()
+                val email = _signedInEmail.value.orEmpty()
                 val localCustomers = repository.getAllCustomersSnapshot()
                 val localTransactions = repository.getAllTransactionsSnapshot()
 
-                // If local database is empty on login, automatically check Google Drive for an existing backup!
                 if (localCustomers.isEmpty() && localTransactions.isEmpty()) {
-                    val discovered = GoogleDocsSyncService.findAndPullLatestCloudBackup(
-                        accessToken = accessToken,
-                        preferredDocId = currentSettings.syncedGoogleDocId,
-                        preferredSheetId = currentSettings.syncedGoogleSheetId
-                    )
+                    val (nextToken, discovered) = withTokenRefresh(appContext, activeToken) { tok ->
+                        GoogleDocsSyncService.findAndPullLatestCloudBackup(
+                            accessToken = tok,
+                            preferredDocId = currentSettings.syncedGoogleDocId,
+                            preferredSheetId = currentSettings.syncedGoogleSheetId
+                        )
+                    }
+                    activeToken = nextToken
                     if (discovered.isSuccess) {
                         val backup = discovered.getOrThrow()
                         val importRes = repository.importBackupJson(backup.jsonPayload)
@@ -988,7 +1276,6 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
                             } else {
                                 repository.updateGoogleDocsSyncInfo(backup.id, System.currentTimeMillis())
                             }
-                            _isSyncingGoogleDocs.value = false
                             scanExistingCustomersForContactPhotos(appContext, showBannerOnResult = false)
                             val isInd = currentSettings.accountType.equals("INDIVIDUAL", ignoreCase = true)
                             _statusBannerMessage.value = if (isBn) {
@@ -1003,7 +1290,6 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
 
-                _isSyncingGoogleDocs.value = false
                 _statusBannerMessage.value = if (isBn) {
                     if (email.isNotBlank()) "✅ Google অ্যাকাউন্ট লগইন সফল ($email)" else "✅ Google অ্যাকাউন্ট লগইন সফল!"
                 } else {
@@ -1013,42 +1299,61 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
 
             GoogleDocsSyncAction.AUTO_RESTORE -> {
                 val hadPendingOffline = currentSettings.hasPendingCloudSync
-                val discoveredRes = GoogleDocsSyncService.findAndPullLatestCloudBackup(
-                    accessToken = accessToken,
-                    preferredDocId = customDocIdInput?.takeIf { it.isNotBlank() } ?: currentSettings.syncedGoogleDocId,
-                    preferredSheetId = currentSettings.syncedGoogleSheetId
-                )
+                val (nextToken, discoveredRes) = withTokenRefresh(appContext, activeToken) { tok ->
+                    GoogleDocsSyncService.findAndPullLatestCloudBackup(
+                        accessToken = tok,
+                        preferredDocId = customDocIdInput?.takeIf { it.isNotBlank() } ?: currentSettings.syncedGoogleDocId,
+                        preferredSheetId = currentSettings.syncedGoogleSheetId
+                    )
+                }
+                activeToken = nextToken
+
                 discoveredRes.onSuccess { backup ->
+                    val preserveSince = if (backup.isSpreadsheet) {
+                        currentSettings.lastSheetSyncedAtMillis
+                    } else {
+                        currentSettings.lastSyncedAtMillis
+                    }
                     val importRes = repository.importBackupJson(
                         jsonContent = backup.jsonPayload,
-                        excludedCustomerIds = pendingDeletedCustomerIds.toSet(),
-                        excludedTxIds = pendingDeletedTxIds.toSet(),
-                        preserveLocalNewerThanMillis = currentSettings.lastSyncedAtMillis
+                        excludedCustomerIds = tombstones.customerIds,
+                        excludedTxIds = tombstones.txIds,
+                        preserveLocalNewerThanMillis = preserveSince,
+                        excludedCustomerUuids = tombstones.customerUuids,
+                        excludedTxUuids = tombstones.txUuids
                     )
                     importRes.onSuccess { (cCount, tCount) ->
                         _isSyncFailedOfflineMode.value = false
                         if (backup.isSpreadsheet) {
                             repository.updateGoogleSheetsSyncInfo(backup.id, System.currentTimeMillis())
                             if (hadPendingOffline) {
-                                val mergedSettings = repository.settingsFlow.first()
-                                GoogleDocsSyncService.syncLedgerToGoogleSheet(
-                                    accessToken = accessToken,
+                                val mergedSettings = currentSettingsSnapshot()
+                                val pushRes = GoogleDocsSyncService.syncLedgerToGoogleSheet(
+                                    accessToken = activeToken,
                                     existingSheetId = backup.id,
                                     settings = mergedSettings,
                                     customers = repository.getAllCustomersSnapshot(),
                                     transactions = repository.getAllTransactionsSnapshot(),
                                     rawBackupJson = repository.exportBackupJson(mergedSettings)
                                 )
+                                pushRes.onSuccess { pRes ->
+                                    repository.updateGoogleSheetsSyncInfo(
+                                        sheetId = pRes.documentId,
+                                        syncedAtMillis = pRes.syncedAtMillis,
+                                        syncedMutationVersion = mergedSettings.localMutationVersion
+                                    )
+                                    repository.clearPendingDeletionTombstones()
+                                }
                             }
                         } else {
-                            val meta = GoogleDocsSyncService.getDocMetadata(accessToken, backup.id).getOrNull()
+                            val meta = GoogleDocsSyncService.getDocMetadata(activeToken, backup.id).getOrNull()
                             val revId = meta?.revisionId.orEmpty()
                             val effectiveTime = meta?.modifiedTimeMillis ?: System.currentTimeMillis()
                             repository.updateGoogleDocsSyncInfo(backup.id, effectiveTime, revId)
                             if (hadPendingOffline) {
-                                val mergedSettings = repository.settingsFlow.first()
+                                val mergedSettings = currentSettingsSnapshot()
                                 val pushRes = GoogleDocsSyncService.syncLedgerToGoogleDoc(
-                                    accessToken = accessToken,
+                                    accessToken = activeToken,
                                     existingDocId = backup.id,
                                     settings = mergedSettings,
                                     customers = repository.getAllCustomersSnapshot(),
@@ -1056,13 +1361,16 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
                                     rawBackupJson = repository.exportBackupJson(mergedSettings)
                                 )
                                 pushRes.onSuccess { pRes ->
-                                    repository.updateGoogleDocsSyncInfo(pRes.documentId, pRes.syncedAtMillis, pRes.revisionId)
-                                    pendingDeletedCustomerIds.clear()
-                                    pendingDeletedTxIds.clear()
+                                    repository.updateGoogleDocsSyncInfo(
+                                        docId = pRes.documentId,
+                                        syncedAtMillis = pRes.syncedAtMillis,
+                                        revisionId = pRes.revisionId,
+                                        syncedMutationVersion = mergedSettings.localMutationVersion
+                                    )
+                                    repository.clearPendingDeletionTombstones()
                                 }
                             }
                         }
-                        _isSyncingGoogleDocs.value = false
                         scanExistingCustomersForContactPhotos(appContext, showBannerOnResult = false)
                         val sourceName = if (backup.isSpreadsheet) "Google Sheets" else "Google Docs"
                         val isInd = currentSettings.accountType.equals("INDIVIDUAL", ignoreCase = true)
@@ -1074,7 +1382,6 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
                             "✅ Restored $cCount $partyUnitEn & $tCount transactions from $sourceName!"
                         }
                     }.onFailure { err ->
-                        _isSyncingGoogleDocs.value = false
                         _statusBannerMessage.value = if (isBn) {
                             "❌ ডাটা রিস্টোর ত্রুটি: ${err.localizedMessage}"
                         } else {
@@ -1082,7 +1389,6 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
                         }
                     }
                 }.onFailure {
-                    _isSyncingGoogleDocs.value = false
                     _statusBannerMessage.value = if (isBn) {
                         "ℹ️ এই Google অ্যাকাউন্টের Drive-এ পূর্বের কোনো ব্যাকআপ পাওয়া যায়নি। লিংক থাকলে নিচে দিন।"
                     } else {
@@ -1098,24 +1404,28 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
                 val customers = repository.getAllCustomersSnapshot()
                 val transactions = repository.getAllTransactionsSnapshot()
                 val rawJson = repository.exportBackupJson(currentSettings)
-                val result = GoogleDocsSyncService.syncLedgerToGoogleDoc(
-                    accessToken = accessToken,
-                    existingDocId = resolvedDocId,
-                    settings = currentSettings,
-                    customers = customers,
-                    transactions = transactions,
-                    rawBackupJson = rawJson
-                )
-                _isSyncingGoogleDocs.value = false
+                val (_, result) = withTokenRefresh(appContext, activeToken) { tok ->
+                    GoogleDocsSyncService.syncLedgerToGoogleDoc(
+                        accessToken = tok,
+                        existingDocId = resolvedDocId,
+                        settings = currentSettings,
+                        customers = customers,
+                        transactions = transactions,
+                        rawBackupJson = rawJson
+                    )
+                }
                 result.onSuccess { syncRes ->
                     _isSyncFailedOfflineMode.value = false
                     repository.updateGoogleDocsSyncInfo(
                         docId = syncRes.documentId,
                         syncedAtMillis = syncRes.syncedAtMillis,
-                        revisionId = syncRes.revisionId
+                        revisionId = syncRes.revisionId,
+                        syncedMutationVersion = currentSettings.localMutationVersion
                     )
-                    pendingDeletedCustomerIds.clear()
-                    pendingDeletedTxIds.clear()
+                    if (currentSettings.syncedGoogleSheetId.isBlank()) {
+                        repository.clearPendingDeletionTombstones()
+                    }
+                    lastPushedPayloadHash = computeCanonicalHash(canonicalizeJsonForHash(rawJson))
                     _statusBannerMessage.value = if (isBn) {
                         "✅ Google Docs-এ লাইভ সিঙ্ক সম্পন্ন হয়েছে!"
                     } else {
@@ -1137,15 +1447,13 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
                     ?.let { GoogleDocsSyncService.extractDocIdFromInput(it) }
                     ?: currentSettings.syncedGoogleDocId
 
-                // Auto-discover latest backup Google Doc from Drive when no ID is manually entered
                 if (resolvedDocId.isBlank()) {
-                    resolvedDocId = GoogleDocsSyncService.findLatestBackupDocId(accessToken).orEmpty()
+                    resolvedDocId = GoogleDocsSyncService.findLatestBackupDocId(activeToken).orEmpty()
                 }
 
-                // If still blank, try auto-discovering across both Docs and Sheets
                 if (resolvedDocId.isBlank()) {
                     executeAuthorizedGoogleDocsSync(
-                        accessToken = accessToken,
+                        accessToken = activeToken,
                         action = GoogleDocsSyncAction.AUTO_RESTORE,
                         customDocIdInput = null
                     )
@@ -1153,20 +1461,26 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
                 }
 
                 val hadPendingOffline = currentSettings.hasPendingCloudSync
-                val pullRes = GoogleDocsSyncService.pullLedgerFromGoogleDoc(
-                    accessToken = accessToken,
-                    documentId = resolvedDocId
-                )
+                val (nextToken, pullRes) = withTokenRefresh(appContext, activeToken) { tok ->
+                    GoogleDocsSyncService.pullLedgerFromGoogleDoc(
+                        accessToken = tok,
+                        documentId = resolvedDocId
+                    )
+                }
+                activeToken = nextToken
+
                 pullRes.onSuccess { jsonPayload ->
                     val importRes = repository.importBackupJson(
                         jsonContent = jsonPayload,
-                        excludedCustomerIds = pendingDeletedCustomerIds.toSet(),
-                        excludedTxIds = pendingDeletedTxIds.toSet(),
-                        preserveLocalNewerThanMillis = currentSettings.lastSyncedAtMillis
+                        excludedCustomerIds = tombstones.customerIds,
+                        excludedTxIds = tombstones.txIds,
+                        preserveLocalNewerThanMillis = currentSettings.lastSyncedAtMillis,
+                        excludedCustomerUuids = tombstones.customerUuids,
+                        excludedTxUuids = tombstones.txUuids
                     )
                     importRes.onSuccess { (cCount, tCount) ->
                         _isSyncFailedOfflineMode.value = false
-                        val meta = GoogleDocsSyncService.getDocMetadata(accessToken, resolvedDocId).getOrNull()
+                        val meta = GoogleDocsSyncService.getDocMetadata(activeToken, resolvedDocId).getOrNull()
                         val revId = meta?.revisionId.orEmpty()
                         val effectiveTime = meta?.modifiedTimeMillis ?: System.currentTimeMillis()
                         repository.updateGoogleDocsSyncInfo(
@@ -1174,11 +1488,10 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
                             syncedAtMillis = effectiveTime,
                             revisionId = revId
                         )
-                        // If there were offline transactions merged during restore, push the merged state back
                         if (hadPendingOffline) {
-                            val mergedSettings = repository.settingsFlow.first()
+                            val mergedSettings = currentSettingsSnapshot()
                             val pushRes = GoogleDocsSyncService.syncLedgerToGoogleDoc(
-                                accessToken = accessToken,
+                                accessToken = activeToken,
                                 existingDocId = resolvedDocId,
                                 settings = mergedSettings,
                                 customers = repository.getAllCustomersSnapshot(),
@@ -1186,12 +1499,15 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
                                 rawBackupJson = repository.exportBackupJson(mergedSettings)
                             )
                             pushRes.onSuccess { pRes ->
-                                repository.updateGoogleDocsSyncInfo(pRes.documentId, pRes.syncedAtMillis, pRes.revisionId)
-                                pendingDeletedCustomerIds.clear()
-                                pendingDeletedTxIds.clear()
+                                repository.updateGoogleDocsSyncInfo(
+                                    docId = pRes.documentId,
+                                    syncedAtMillis = pRes.syncedAtMillis,
+                                    revisionId = pRes.revisionId,
+                                    syncedMutationVersion = mergedSettings.localMutationVersion
+                                )
+                                repository.clearPendingDeletionTombstones()
                             }
                         }
-                        _isSyncingGoogleDocs.value = false
                         scanExistingCustomersForContactPhotos(appContext, showBannerOnResult = false)
                         val isInd = currentSettings.accountType.equals("INDIVIDUAL", ignoreCase = true)
                         _statusBannerMessage.value = if (isBn) {
@@ -1202,7 +1518,6 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
                             "✅ Restored $cCount $partyUnitEn & $tCount transactions from Google Docs!"
                         }
                     }.onFailure { err ->
-                        _isSyncingGoogleDocs.value = false
                         _isSyncFailedOfflineMode.value = true
                         _statusBannerMessage.value = if (isBn) {
                             "📴 অফলাইন মোড — ডাটা পার্সিং ত্রুটি: ${err.localizedMessage}"
@@ -1211,7 +1526,6 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
                         }
                     }
                 }.onFailure { err ->
-                    _isSyncingGoogleDocs.value = false
                     _isSyncFailedOfflineMode.value = true
                     repository.setPendingCloudSync(true, err.localizedMessage ?: "Pull failed")
                     _statusBannerMessage.value = if (isBn) {
@@ -1229,21 +1543,27 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
                 val customers = repository.getAllCustomersSnapshot()
                 val transactions = repository.getAllTransactionsSnapshot()
                 val rawJson = repository.exportBackupJson(currentSettings)
-                val result = GoogleDocsSyncService.syncLedgerToGoogleSheet(
-                    accessToken = accessToken,
-                    existingSheetId = resolvedSheetId,
-                    settings = currentSettings,
-                    customers = customers,
-                    transactions = transactions,
-                    rawBackupJson = rawJson
-                )
-                _isSyncingGoogleDocs.value = false
+                val (_, result) = withTokenRefresh(appContext, activeToken) { tok ->
+                    GoogleDocsSyncService.syncLedgerToGoogleSheet(
+                        accessToken = tok,
+                        existingSheetId = resolvedSheetId,
+                        settings = currentSettings,
+                        customers = customers,
+                        transactions = transactions,
+                        rawBackupJson = rawJson
+                    )
+                }
                 result.onSuccess { syncRes ->
                     _isSyncFailedOfflineMode.value = false
                     repository.updateGoogleSheetsSyncInfo(
                         sheetId = syncRes.documentId,
-                        syncedAtMillis = syncRes.syncedAtMillis
+                        syncedAtMillis = syncRes.syncedAtMillis,
+                        syncedMutationVersion = currentSettings.localMutationVersion
                     )
+                    if (currentSettings.syncedGoogleDocId.isBlank()) {
+                        repository.clearPendingDeletionTombstones()
+                    }
+                    lastPushedPayloadHash = computeCanonicalHash(canonicalizeJsonForHash(rawJson))
                     _statusBannerMessage.value = if (isBn) {
                         "✅ Google Sheets-এ লাইভ সিঙ্ক সম্পন্ন হয়েছে!"
                     } else {
@@ -1265,15 +1585,13 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
                     ?.let { GoogleDocsSyncService.extractSheetIdFromInput(it) }
                     ?: currentSettings.syncedGoogleSheetId
 
-                // Auto-discover latest backup Google Sheet from Drive when no ID is manually entered
                 if (resolvedSheetId.isBlank()) {
-                    resolvedSheetId = GoogleDocsSyncService.findLatestBackupSheetId(accessToken).orEmpty()
+                    resolvedSheetId = GoogleDocsSyncService.findLatestBackupSheetId(activeToken).orEmpty()
                 }
 
-                // If still blank, try auto-discovering across both Sheets and Docs
                 if (resolvedSheetId.isBlank()) {
                     executeAuthorizedGoogleDocsSync(
-                        accessToken = accessToken,
+                        accessToken = activeToken,
                         action = GoogleDocsSyncAction.AUTO_RESTORE,
                         customDocIdInput = null
                     )
@@ -1281,30 +1599,49 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
                 }
 
                 val hadPendingOffline = currentSettings.hasPendingCloudSync
-                val pullRes = GoogleDocsSyncService.pullLedgerFromGoogleSheet(
-                    accessToken = accessToken,
-                    spreadsheetId = resolvedSheetId
-                )
+                val (nextToken, pullRes) = withTokenRefresh(appContext, activeToken) { tok ->
+                    GoogleDocsSyncService.pullLedgerFromGoogleSheet(
+                        accessToken = tok,
+                        spreadsheetId = resolvedSheetId
+                    )
+                }
+                activeToken = nextToken
+
                 pullRes.onSuccess { jsonPayload ->
-                    val importRes = repository.importBackupJson(jsonPayload)
+                    val importRes = repository.importBackupJson(
+                        jsonContent = jsonPayload,
+                        excludedCustomerIds = tombstones.customerIds,
+                        excludedTxIds = tombstones.txIds,
+                        preserveLocalNewerThanMillis = currentSettings.lastSheetSyncedAtMillis,
+                        excludedCustomerUuids = tombstones.customerUuids,
+                        excludedTxUuids = tombstones.txUuids
+                    )
                     importRes.onSuccess { (cCount, tCount) ->
                         _isSyncFailedOfflineMode.value = false
+                        val modTime = GoogleDocsSyncService.getFileModifiedTimeMillis(activeToken, resolvedSheetId)
                         repository.updateGoogleSheetsSyncInfo(
                             sheetId = resolvedSheetId,
-                            syncedAtMillis = System.currentTimeMillis()
+                            syncedAtMillis = modTime ?: System.currentTimeMillis()
                         )
                         if (hadPendingOffline) {
-                            val mergedSettings = repository.settingsFlow.first()
-                            GoogleDocsSyncService.syncLedgerToGoogleSheet(
-                                accessToken = accessToken,
+                            val mergedSettings = currentSettingsSnapshot()
+                            val pushRes = GoogleDocsSyncService.syncLedgerToGoogleSheet(
+                                accessToken = activeToken,
                                 existingSheetId = resolvedSheetId,
                                 settings = mergedSettings,
                                 customers = repository.getAllCustomersSnapshot(),
                                 transactions = repository.getAllTransactionsSnapshot(),
                                 rawBackupJson = repository.exportBackupJson(mergedSettings)
                             )
+                            pushRes.onSuccess { pRes ->
+                                repository.updateGoogleSheetsSyncInfo(
+                                    sheetId = pRes.documentId,
+                                    syncedAtMillis = pRes.syncedAtMillis,
+                                    syncedMutationVersion = mergedSettings.localMutationVersion
+                                )
+                                repository.clearPendingDeletionTombstones()
+                            }
                         }
-                        _isSyncingGoogleDocs.value = false
                         scanExistingCustomersForContactPhotos(appContext, showBannerOnResult = false)
                         val isInd = currentSettings.accountType.equals("INDIVIDUAL", ignoreCase = true)
                         _statusBannerMessage.value = if (isBn) {
@@ -1315,7 +1652,6 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
                             "✅ Restored $cCount $partyUnitEn & $tCount transactions from Google Sheets!"
                         }
                     }.onFailure { err ->
-                        _isSyncingGoogleDocs.value = false
                         _isSyncFailedOfflineMode.value = true
                         _statusBannerMessage.value = if (isBn) {
                             "📴 অফলাইন মোড — ডাটা পার্সিং ত্রুটি: ${err.localizedMessage}"
@@ -1324,7 +1660,6 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
                         }
                     }
                 }.onFailure { err ->
-                    _isSyncingGoogleDocs.value = false
                     _isSyncFailedOfflineMode.value = true
                     repository.setPendingCloudSync(true, err.localizedMessage ?: "Sheet pull failed")
                     _statusBannerMessage.value = if (isBn) {
@@ -1364,14 +1699,14 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
         forceEvenIfAutoSyncOff: Boolean
     ) {
         val appContext = getApplication<Application>()
-        val currentSettings = repository.settingsFlow.first { it.isSettingsLoaded }
-        val hasDoc = currentSettings.syncedGoogleDocId.isNotBlank()
-        val hasSheet = currentSettings.syncedGoogleSheetId.isNotBlank()
-        if ((!currentSettings.autoSyncGoogleDocs && !forceEvenIfAutoSyncOff) || (!hasDoc && !hasSheet)) {
+        val preCheckSettings = currentSettingsSnapshot()
+        val hasDoc = preCheckSettings.syncedGoogleDocId.isNotBlank()
+        val hasSheet = preCheckSettings.syncedGoogleSheetId.isNotBlank()
+        if ((!preCheckSettings.autoSyncGoogleDocs && !forceEvenIfAutoSyncOff) || (!hasDoc && !hasSheet)) {
             return
         }
 
-        val isBn = currentSettings.language != "EN"
+        val isBn = !preCheckSettings.language.equals("EN", ignoreCase = true)
         if (!checkIsOnline()) {
             _isNetworkOnline.value = false
             _isSyncFailedOfflineMode.value = true
@@ -1382,311 +1717,375 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
 
-        if (_isSyncingGoogleDocs.value) {
-            triggerAutoSyncGoogleDocsIfConfigured(delayMillis = 2000L, notifyOnOfflineRecovery, forceEvenIfAutoSyncOff)
-            return
-        }
+        syncMutex.withLock {
+            _isSyncingGoogleDocs.value = true
+            try {
+                val currentSettings = currentSettingsSnapshot()
+                val docIdConfigured = currentSettings.syncedGoogleDocId.isNotBlank()
+                val sheetIdConfigured = currentSettings.syncedGoogleSheetId.isNotBlank()
+                if ((!currentSettings.autoSyncGoogleDocs && !forceEvenIfAutoSyncOff) || (!docIdConfigured && !sheetIdConfigured)) {
+                    return
+                }
 
-        isMutatingOrPushing = true
-        _isSyncingGoogleDocs.value = true
+                val authOutcome = GoogleDocsSyncService.authorizeGoogleDocs(appContext)
+                if (authOutcome !is GoogleDocsAuthOutcome.Authorized) {
+                    _isSyncFailedOfflineMode.value = true
+                    val errMsg = (authOutcome as? GoogleDocsAuthOutcome.Error)?.message
+                        ?: if (isBn) "ক্লাউড সিঙ্ক অনুমোদন প্রয়োজন" else "Cloud sync authorization required"
+                    repository.setPendingCloudSync(true, errMsg)
+                    return
+                }
 
-        try {
-            val authOutcome = GoogleDocsSyncService.authorizeGoogleDocs(appContext)
-            if (authOutcome !is GoogleDocsAuthOutcome.Authorized) {
-                _isSyncFailedOfflineMode.value = true
-                val errMsg = (authOutcome as? GoogleDocsAuthOutcome.Error)?.message
-                    ?: if (isBn) "ক্লাউড সিঙ্ক অনুমোদন প্রয়োজন" else "Cloud sync authorization required"
-                repository.setPendingCloudSync(true, errMsg)
-                return
-            }
+                var token = authOutcome.accessToken
+                val fetchedGooglePhoto = GoogleDocsSyncService.fetchAndSaveGoogleProfilePhoto(appContext, token)
+                if (!fetchedGooglePhoto.isNullOrBlank()) {
+                    repository.updateGooglePhotoUrl(fetchedGooglePhoto)
+                }
 
-            val token = authOutcome.accessToken
-            val fetchedGooglePhoto = GoogleDocsSyncService.fetchAndSaveGoogleProfilePhoto(appContext, token)
-            if (!fetchedGooglePhoto.isNullOrBlank()) {
-                repository.updateGooglePhotoUrl(fetchedGooglePhoto)
-            }
+                val tombstones = repository.getPendingDeletionTombstones()
 
-            // 1. Pre-Push Remote Check + Smart Merge before pushing:
-            if (hasDoc) {
-                val docId = currentSettings.syncedGoogleDocId
-                val metaRes = GoogleDocsSyncService.getDocMetadata(token, docId)
-                if (metaRes.isSuccess) {
-                    val meta = metaRes.getOrThrow()
-                    val lastRevId = currentSettings.lastSyncedDocRevisionId
-                    val lastSyncedAt = currentSettings.lastSyncedAtMillis
-                    val remoteModTime = meta.modifiedTimeMillis
+                // 1. Pre-Push Remote Check + Smart Merge before pushing (Docs & Sheets)
+                if (docIdConfigured) {
+                    val docId = currentSettings.syncedGoogleDocId
+                    val (nextToken, metaRes) = withTokenRefresh(appContext, token) { tok ->
+                        GoogleDocsSyncService.getDocMetadata(tok, docId)
+                    }
+                    token = nextToken
+                    if (metaRes.isSuccess) {
+                        val meta = metaRes.getOrThrow()
+                        val lastRevId = currentSettings.lastSyncedDocRevisionId
+                        val lastSyncedAt = currentSettings.lastSyncedAtMillis
+                        val remoteModTime = meta.modifiedTimeMillis
 
-                    val isRevisionChanged = meta.revisionId.isNotBlank() && lastRevId.isNotBlank() && meta.revisionId != lastRevId
-                    val isTimeNewer = remoteModTime != null && remoteModTime > (lastSyncedAt + 2000L)
+                        val isRevisionChanged = meta.revisionId.isNotBlank() && lastRevId.isNotBlank() && meta.revisionId != lastRevId
+                        val isTimeNewer = remoteModTime != null && remoteModTime > (lastSyncedAt + 2000L)
 
-                    if (isRevisionChanged || isTimeNewer) {
-                        val pullRes = GoogleDocsSyncService.pullLedgerFromGoogleDoc(token, docId)
+                        if (isRevisionChanged || isTimeNewer) {
+                            val pullRes = GoogleDocsSyncService.pullLedgerFromGoogleDoc(token, docId)
+                            if (pullRes.isSuccess) {
+                                repository.importBackupJson(
+                                    jsonContent = pullRes.getOrThrow(),
+                                    excludedCustomerIds = tombstones.customerIds,
+                                    excludedTxIds = tombstones.txIds,
+                                    preserveLocalNewerThanMillis = lastSyncedAt,
+                                    excludedCustomerUuids = tombstones.customerUuids,
+                                    excludedTxUuids = tombstones.txUuids
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (sheetIdConfigured) {
+                    val sheetId = currentSettings.syncedGoogleSheetId
+                    val remoteSheetMod = GoogleDocsSyncService.getFileModifiedTimeMillis(token, sheetId)
+                    if (remoteSheetMod != null && remoteSheetMod > (currentSettings.lastSheetSyncedAtMillis + 2000L)) {
+                        val pullRes = GoogleDocsSyncService.pullLedgerFromGoogleSheet(token, sheetId)
                         if (pullRes.isSuccess) {
-                            val cloudJson = pullRes.getOrThrow()
                             repository.importBackupJson(
-                                jsonContent = cloudJson,
-                                excludedCustomerIds = pendingDeletedCustomerIds.toSet(),
-                                excludedTxIds = pendingDeletedTxIds.toSet(),
-                                preserveLocalNewerThanMillis = lastSyncedAt
+                                jsonContent = pullRes.getOrThrow(),
+                                excludedCustomerIds = tombstones.customerIds,
+                                excludedTxIds = tombstones.txIds,
+                                preserveLocalNewerThanMillis = currentSettings.lastSheetSyncedAtMillis,
+                                excludedCustomerUuids = tombstones.customerUuids,
+                                excludedTxUuids = tombstones.txUuids
                             )
                         }
                     }
                 }
-            }
 
-            // 2. Prepare post-merge snapshot
-            val refreshedSettings = repository.settingsFlow.first { it.isSettingsLoaded }
-            val rawJson = repository.exportBackupJson(refreshedSettings)
-            val postMergeHash = computeMd5(rawJson)
+                // 2. Prepare post-merge snapshot
+                val refreshedSettings = currentSettingsSnapshot()
+                val mutationVersionAtPush = refreshedSettings.localMutationVersion
+                val rawJson = repository.exportBackupJson(refreshedSettings)
+                val postMergeHash = computeCanonicalHash(canonicalizeJsonForHash(rawJson))
 
-            val customers = repository.getAllCustomersSnapshot()
-            val transactions = repository.getAllTransactionsSnapshot()
-            var allSucceeded = true
-            var failureReason = ""
+                val customers = repository.getAllCustomersSnapshot()
+                val transactions = repository.getAllTransactionsSnapshot()
+                var allSucceeded = true
+                var failureReason = ""
 
-            if (hasDoc) {
-                val res = GoogleDocsSyncService.syncLedgerToGoogleDoc(
-                    accessToken = token,
-                    existingDocId = refreshedSettings.syncedGoogleDocId,
-                    settings = refreshedSettings,
-                    customers = customers,
-                    transactions = transactions,
-                    rawBackupJson = rawJson
-                )
-                res.onSuccess { syncRes ->
-                    repository.updateGoogleDocsSyncInfo(
-                        docId = syncRes.documentId,
-                        syncedAtMillis = syncRes.syncedAtMillis,
-                        revisionId = syncRes.revisionId
-                    )
-                    pendingDeletedCustomerIds.clear()
-                    pendingDeletedTxIds.clear()
-                }.onFailure { err ->
-                    allSucceeded = false
-                    failureReason = err.localizedMessage ?: "Google Docs sync failed"
-                }
-            }
-
-            if (hasSheet) {
-                val sheetRes = GoogleDocsSyncService.syncLedgerToGoogleSheet(
-                    accessToken = token,
-                    existingSheetId = refreshedSettings.syncedGoogleSheetId,
-                    settings = refreshedSettings,
-                    customers = customers,
-                    transactions = transactions,
-                    rawBackupJson = rawJson
-                )
-                sheetRes.onSuccess { syncRes ->
-                    repository.updateGoogleSheetsSyncInfo(
-                        sheetId = syncRes.documentId,
-                        syncedAtMillis = syncRes.syncedAtMillis
-                    )
-                }.onFailure { err ->
-                    allSucceeded = false
-                    failureReason = err.localizedMessage ?: "Google Sheets sync failed"
-                }
-            }
-
-            if (allSucceeded) {
-                lastPushedPayloadHash = postMergeHash
-                lastKnownRemoteDocHash = postMergeHash
-                lastKnownRemoteSheetHash = postMergeHash
-                _isSyncFailedOfflineMode.value = false
-                repository.setPendingCloudSync(false, "")
-                if (notifyOnOfflineRecovery) {
-                    _statusBannerMessage.value = if (isBn) {
-                        "✅ অফলাইন লেনদেনগুলো Google ক্লাউডে সিঙ্ক হয়েছে!"
-                    } else {
-                        "✅ Offline transactions synced to Google Cloud!"
+                if (docIdConfigured) {
+                    val (nextToken, res) = withTokenRefresh(appContext, token) { tok ->
+                        GoogleDocsSyncService.syncLedgerToGoogleDoc(
+                            accessToken = tok,
+                            existingDocId = refreshedSettings.syncedGoogleDocId,
+                            settings = refreshedSettings,
+                            customers = customers,
+                            transactions = transactions,
+                            rawBackupJson = rawJson
+                        )
+                    }
+                    token = nextToken
+                    res.onSuccess { syncRes ->
+                        repository.updateGoogleDocsSyncInfo(
+                            docId = syncRes.documentId,
+                            syncedAtMillis = syncRes.syncedAtMillis,
+                            revisionId = syncRes.revisionId,
+                            syncedMutationVersion = mutationVersionAtPush
+                        )
+                    }.onFailure { err ->
+                        allSucceeded = false
+                        failureReason = err.localizedMessage ?: "Google Docs sync failed"
                     }
                 }
-            } else {
-                _isSyncFailedOfflineMode.value = true
-                repository.setPendingCloudSync(true, failureReason)
-                if (notifyOnOfflineRecovery) {
-                    _statusBannerMessage.value = if (isBn) {
-                        "📴 অফলাইন মোড: সিঙ্ক ব্যর্থ ($failureReason)"
-                    } else {
-                        "📴 Offline Mode: Sync failed ($failureReason)"
+
+                if (sheetIdConfigured) {
+                    val (_, sheetRes) = withTokenRefresh(appContext, token) { tok ->
+                        GoogleDocsSyncService.syncLedgerToGoogleSheet(
+                            accessToken = tok,
+                            existingSheetId = refreshedSettings.syncedGoogleSheetId,
+                            settings = refreshedSettings,
+                            customers = customers,
+                            transactions = transactions,
+                            rawBackupJson = rawJson
+                        )
+                    }
+                    sheetRes.onSuccess { syncRes ->
+                        repository.updateGoogleSheetsSyncInfo(
+                            sheetId = syncRes.documentId,
+                            syncedAtMillis = syncRes.syncedAtMillis,
+                            syncedMutationVersion = mutationVersionAtPush
+                        )
+                    }.onFailure { err ->
+                        allSucceeded = false
+                        failureReason = err.localizedMessage ?: "Google Sheets sync failed"
                     }
                 }
+
+                if (allSucceeded) {
+                    repository.clearPendingDeletionTombstones()
+                    lastPushedPayloadHash = postMergeHash
+                    lastKnownRemoteDocHash = postMergeHash
+                    lastKnownRemoteSheetHash = postMergeHash
+                    _isSyncFailedOfflineMode.value = false
+                    repository.setPendingCloudSync(false, "")
+                    if (notifyOnOfflineRecovery) {
+                        _statusBannerMessage.value = if (isBn) {
+                            "✅ অফলাইন লেনদেনগুলো Google ক্লাউডে সিঙ্ক হয়েছে!"
+                        } else {
+                            "✅ Offline transactions synced to Google Cloud!"
+                        }
+                    }
+                } else {
+                    _isSyncFailedOfflineMode.value = true
+                    repository.setPendingCloudSync(true, failureReason)
+                    if (notifyOnOfflineRecovery) {
+                        _statusBannerMessage.value = if (isBn) {
+                            "📴 অফলাইন মোড: সিঙ্ক ব্যর্থ ($failureReason)"
+                        } else {
+                            "📴 Offline Mode: Sync failed ($failureReason)"
+                        }
+                    }
+                }
+            } finally {
+                _isSyncingGoogleDocs.value = false
             }
-        } finally {
-            _isSyncingGoogleDocs.value = false
-            isMutatingOrPushing = false
         }
     }
 
     /**
      * Checks if Google Docs or Google Sheets has newer changes made outside this device (e.g. from web app)
-     * by fetching lightweight document metadata first (<300 bytes), avoiding 429 rate limits and battery drain.
-     * If changes are detected, pulls and safely merges them into Room database without deleting unsynced local records.
+     * using lightweight metadata calls first, avoiding rate limits and battery drain.
      */
     suspend fun checkForCloudChangesAndMerge(isManual: Boolean = false): Boolean {
         val appContext = getApplication<Application>()
-        val currentSettings = repository.settingsFlow.first { it.isSettingsLoaded }
-        val hasDoc = currentSettings.syncedGoogleDocId.isNotBlank()
-        val hasSheet = currentSettings.syncedGoogleSheetId.isNotBlank()
-        if ((!currentSettings.autoSyncGoogleDocs && !isManual) || (!hasDoc && !hasSheet)) {
+        val preSettings = currentSettingsSnapshot()
+        val hasDoc = preSettings.syncedGoogleDocId.isNotBlank()
+        val hasSheet = preSettings.syncedGoogleSheetId.isNotBlank()
+        if ((!preSettings.autoSyncGoogleDocs && !isManual) || (!hasDoc && !hasSheet)) {
             return false
         }
-        if (!checkIsOnline() || _isSyncingGoogleDocs.value) {
+        if (!checkIsOnline()) {
             return false
         }
-
-        // Mutation lock check: skip poll if user is mutating or within 8 seconds grace period
-        val now = System.currentTimeMillis()
-        if (!isManual && (isMutatingOrPushing || (now - lastLocalMutationAtMillis < 8000L))) {
+        if (!isManual && (syncMutex.isLocked || (System.currentTimeMillis() - lastLocalMutationAtMillis.get() < 8000L))) {
             return false
         }
 
-        // If user made changes offline that are pending sync, push them first with smart merge!
-        if (currentSettings.hasPendingCloudSync) {
+        if (preSettings.hasPendingCloudSync) {
             performAutoPushInternal(notifyOnOfflineRecovery = false, forceEvenIfAutoSyncOff = true)
             return false
         }
 
-        val authOutcome = GoogleDocsSyncService.authorizeGoogleDocs(appContext)
-        if (authOutcome !is GoogleDocsAuthOutcome.Authorized) {
-            return false
-        }
+        return syncMutex.withLock {
+            val currentSettings = currentSettingsSnapshot()
+            if (currentSettings.hasPendingCloudSync) {
+                return@withLock false
+            }
+            if (!isManual && (System.currentTimeMillis() - lastLocalMutationAtMillis.get() < 8000L)) {
+                return@withLock false
+            }
 
-        val token = authOutcome.accessToken
-        _isSyncingGoogleDocs.value = true
-        var mergedAny = false
-        var cloudCheckSucceeded = false
-        var totalMergedTransactions = 0
-        val isBn = currentSettings.language != "EN"
+            val authOutcome = GoogleDocsSyncService.authorizeGoogleDocs(appContext)
+            if (authOutcome !is GoogleDocsAuthOutcome.Authorized) {
+                return@withLock false
+            }
 
-        try {
-            if (hasDoc) {
-                val docId = currentSettings.syncedGoogleDocId
-                // Lightweight metadata check first:
-                val metaRes = GoogleDocsSyncService.getDocMetadata(token, docId)
-                if (metaRes.isSuccess) {
-                    cloudCheckSucceeded = true
-                    val meta = metaRes.getOrThrow()
-                    val lastRevId = currentSettings.lastSyncedDocRevisionId
-                    val lastSyncedAt = currentSettings.lastSyncedAtMillis
-                    val remoteModTime = meta.modifiedTimeMillis
+            var token = authOutcome.accessToken
+            _isSyncingGoogleDocs.value = true
+            var mergedAny = false
+            var cloudCheckSucceeded = false
+            val isBn = !currentSettings.language.equals("EN", ignoreCase = true)
+            val tombstones = repository.getPendingDeletionTombstones()
 
-                    val isRevisionChanged = meta.revisionId.isNotBlank() && (lastRevId.isBlank() || meta.revisionId != lastRevId)
-                    val isTimeNewer = remoteModTime != null && remoteModTime > (lastSyncedAt + 2000L)
+            try {
+                if (hasDoc) {
+                    val docId = currentSettings.syncedGoogleDocId
+                    val (nextToken, metaRes) = withTokenRefresh(appContext, token) { tok ->
+                        GoogleDocsSyncService.getDocMetadata(tok, docId)
+                    }
+                    token = nextToken
+                    if (metaRes.isSuccess) {
+                        cloudCheckSucceeded = true
+                        val meta = metaRes.getOrThrow()
+                        val lastRevId = currentSettings.lastSyncedDocRevisionId
+                        val lastSyncedAt = currentSettings.lastSyncedAtMillis
+                        val remoteModTime = meta.modifiedTimeMillis
 
-                    if (isManual || isRevisionChanged || isTimeNewer) {
-                        // Check mutation lock before starting network pull:
-                        if (!isManual && (isMutatingOrPushing || (System.currentTimeMillis() - lastLocalMutationAtMillis < 8000L))) {
-                            return false
-                        }
+                        val isRevisionChanged = meta.revisionId.isNotBlank() && (lastRevId.isBlank() || meta.revisionId != lastRevId)
+                        val isTimeNewer = remoteModTime != null && remoteModTime > (lastSyncedAt + 2000L)
 
-                        val pullRes = GoogleDocsSyncService.pullLedgerFromGoogleDoc(token, docId)
-                        if (pullRes.isSuccess) {
-                            // Check mutation lock right after downloading, before writing to Room/SQLite!
-                            if (!isManual && (isMutatingOrPushing || (System.currentTimeMillis() - lastLocalMutationAtMillis < 8000L))) {
-                                return false
+                        if (isManual || isRevisionChanged || isTimeNewer) {
+                            if (!isManual && (System.currentTimeMillis() - lastLocalMutationAtMillis.get() < 8000L)) {
+                                return@withLock false
                             }
+                            val pullRes = GoogleDocsSyncService.pullLedgerFromGoogleDoc(token, docId)
+                            if (pullRes.isSuccess) {
+                                if (!isManual && (System.currentTimeMillis() - lastLocalMutationAtMillis.get() < 8000L)) {
+                                    return@withLock false
+                                }
+                                val rawJson = pullRes.getOrThrow()
+                                val remoteHash = computeCanonicalHash(canonicalizeJsonForHash(rawJson))
+                                if (remoteHash.isNotBlank() && (isManual || (remoteHash != lastKnownRemoteDocHash && remoteHash != lastPushedPayloadHash))) {
+                                    val importRes = repository.importBackupJson(
+                                        jsonContent = rawJson,
+                                        excludedCustomerIds = tombstones.customerIds,
+                                        excludedTxIds = tombstones.txIds,
+                                        preserveLocalNewerThanMillis = lastSyncedAt,
+                                        excludedCustomerUuids = tombstones.customerUuids,
+                                        excludedTxUuids = tombstones.txUuids
+                                    )
+                                    if (importRes.isSuccess) {
+                                        lastKnownRemoteDocHash = remoteHash
+                                        val effectiveTimestamp = remoteModTime ?: System.currentTimeMillis()
+                                        repository.updateGoogleDocsSyncInfo(
+                                            docId = docId,
+                                            syncedAtMillis = effectiveTimestamp,
+                                            revisionId = meta.revisionId
+                                        )
+                                        mergedAny = true
+                                    }
+                                } else if (remoteHash.isNotBlank()) {
+                                    lastKnownRemoteDocHash = remoteHash
+                                }
+                            }
+                        }
+                    }
+                }
 
+                if (hasSheet) {
+                    val sheetId = currentSettings.syncedGoogleSheetId
+                    // Lightweight Drive modifiedTime check FIRST so Sheets are not downloaded every 12 seconds!
+                    val remoteModTime = GoogleDocsSyncService.getFileModifiedTimeMillis(token, sheetId)
+                    if (remoteModTime != null) {
+                        cloudCheckSucceeded = true
+                    }
+                    val lastSheetSync = currentSettings.lastSheetSyncedAtMillis
+                    val isSheetTimeNewer = remoteModTime != null && remoteModTime > (lastSheetSync + 2000L)
+                    if (isManual || isSheetTimeNewer) {
+                        if (!isManual && (System.currentTimeMillis() - lastLocalMutationAtMillis.get() < 8000L)) {
+                            return@withLock false
+                        }
+                        val (nextToken, pullRes) = withTokenRefresh(appContext, token) { tok ->
+                            GoogleDocsSyncService.pullLedgerFromGoogleSheet(tok, sheetId)
+                        }
+                        token = nextToken
+                        if (pullRes.isSuccess) {
+                            cloudCheckSucceeded = true
+                            if (!isManual && (System.currentTimeMillis() - lastLocalMutationAtMillis.get() < 8000L)) {
+                                return@withLock false
+                            }
                             val rawJson = pullRes.getOrThrow()
-                            val remoteHash = computeMd5(rawJson)
-                            if (remoteHash.isNotBlank() && (isManual || remoteHash != lastPushedPayloadHash)) {
+                            val remoteHash = computeCanonicalHash(canonicalizeJsonForHash(rawJson))
+                            if (remoteHash.isNotBlank() && (isManual || (remoteHash != lastKnownRemoteSheetHash && remoteHash != lastPushedPayloadHash))) {
                                 val importRes = repository.importBackupJson(
                                     jsonContent = rawJson,
-                                    excludedCustomerIds = pendingDeletedCustomerIds.toSet(),
-                                    excludedTxIds = pendingDeletedTxIds.toSet(),
-                                    preserveLocalNewerThanMillis = lastSyncedAt
+                                    excludedCustomerIds = tombstones.customerIds,
+                                    excludedTxIds = tombstones.txIds,
+                                    preserveLocalNewerThanMillis = lastSheetSync,
+                                    excludedCustomerUuids = tombstones.customerUuids,
+                                    excludedTxUuids = tombstones.txUuids
                                 )
                                 if (importRes.isSuccess) {
-                                    val (_, txCount) = importRes.getOrThrow()
-                                    totalMergedTransactions += txCount
-                                    lastKnownRemoteDocHash = remoteHash
-                                    val effectiveTimestamp = remoteModTime ?: System.currentTimeMillis()
-                                    repository.updateGoogleDocsSyncInfo(
-                                        docId = docId,
-                                        syncedAtMillis = effectiveTimestamp,
-                                        revisionId = meta.revisionId
+                                    lastKnownRemoteSheetHash = remoteHash
+                                    repository.updateGoogleSheetsSyncInfo(
+                                        sheetId = sheetId,
+                                        syncedAtMillis = remoteModTime ?: System.currentTimeMillis()
                                     )
                                     mergedAny = true
                                 }
                             } else if (remoteHash.isNotBlank()) {
-                                lastKnownRemoteDocHash = remoteHash
+                                lastKnownRemoteSheetHash = remoteHash
                             }
                         }
                     }
                 }
-            }
 
-            if (hasSheet) {
-                val sheetId = currentSettings.syncedGoogleSheetId
-                val pullRes = GoogleDocsSyncService.pullLedgerFromGoogleSheet(token, sheetId)
-                if (pullRes.isSuccess) {
-                    cloudCheckSucceeded = true
-                    if (!isManual && (isMutatingOrPushing || (System.currentTimeMillis() - lastLocalMutationAtMillis < 8000L))) {
-                        return false
-                    }
-                    val rawJson = pullRes.getOrThrow()
-                    val remoteHash = computeMd5(rawJson)
-                    if (remoteHash.isNotBlank() && remoteHash != lastKnownRemoteSheetHash && remoteHash != lastPushedPayloadHash) {
-                        val importRes = repository.importBackupJson(
-                            jsonContent = rawJson,
-                            excludedCustomerIds = pendingDeletedCustomerIds.toSet(),
-                            excludedTxIds = pendingDeletedTxIds.toSet(),
-                            preserveLocalNewerThanMillis = currentSettings.lastSheetSyncedAtMillis
-                        )
-                        if (importRes.isSuccess) {
-                            val (_, txCount) = importRes.getOrThrow()
-                            totalMergedTransactions += txCount
-                            lastKnownRemoteSheetHash = remoteHash
-                            repository.updateGoogleSheetsSyncInfo(sheetId, System.currentTimeMillis())
-                            mergedAny = true
-                        }
-                    } else if (remoteHash.isNotBlank()) {
-                        lastKnownRemoteSheetHash = remoteHash
-                    }
+                if (cloudCheckSucceeded && !currentSettings.hasPendingCloudSync &&
+                    (_isSyncFailedOfflineMode.value || currentSettings.lastSyncError.isNotBlank())
+                ) {
+                    _isSyncFailedOfflineMode.value = false
+                    repository.setPendingCloudSync(false, "")
                 }
-            }
 
-            if (cloudCheckSucceeded && !currentSettings.hasPendingCloudSync &&
-                (_isSyncFailedOfflineMode.value || currentSettings.lastSyncError.isNotBlank())
-            ) {
-                _isSyncFailedOfflineMode.value = false
-                repository.setPendingCloudSync(false, "")
-            }
-
-            if (mergedAny) {
-                _statusBannerMessage.value = if (isBn) {
-                    "🔄 ওয়েব অ্যাপ থেকে নতুন তথ্য সিঙ্ক হয়েছে!"
-                } else {
-                    "🔄 Synced latest updates from web app!"
-                }
-            }
-        } catch (_: Exception) {
-        } finally {
-            _isSyncingGoogleDocs.value = false
-        }
-
-        return mergedAny
-    }
-
-    fun exportDatabaseToUri(context: Context, targetUri: Uri) {
-        viewModelScope.launch {
-            try {
-                val jsonString = withContext(Dispatchers.IO) {
-                    val json = repository.exportBackupJson(uiState.value.settings)
-                    context.contentResolver.openOutputStream(targetUri)?.use { out ->
-                        out.write(json.toByteArray(Charsets.UTF_8))
-                    }
-                    json
-                }
-                val isBn = uiState.value.settings.language != "EN"
-                if (jsonString.isNotEmpty()) {
+                if (mergedAny) {
                     _statusBannerMessage.value = if (isBn) {
-                        "✅ JSON ডাটাবেস ব্যাকআপ সফলভাবে সেভ হয়েছে!"
+                        "🔄 ওয়েব অ্যাপ থেকে নতুন তথ্য সিঙ্ক হয়েছে!"
                     } else {
-                        "✅ JSON database backup saved successfully!"
+                        "🔄 Synced latest updates from web app!"
                     }
                 }
             } catch (e: Exception) {
-                val isBn = uiState.value.settings.language != "EN"
+                if (e is CancellationException) throw e
+            } finally {
+                _isSyncingGoogleDocs.value = false
+            }
+
+            mergedAny
+        }
+    }
+
+    fun exportDatabaseToUri(targetUri: Uri) {
+        exportDatabaseToUri(getApplication<Application>(), targetUri)
+    }
+
+    fun exportDatabaseToUri(@Suppress("UNUSED_PARAMETER") context: Context, targetUri: Uri) {
+        viewModelScope.launch {
+            val appCtx = getApplication<Application>()
+            val currentSettings = currentSettingsSnapshot()
+            val isBn = !currentSettings.language.equals("EN", ignoreCase = true)
+            try {
+                withContext(Dispatchers.IO) {
+                    val json = repository.exportBackupJson(
+                        currentSettings = currentSettings,
+                        includeLocalReceiptPaths = true,
+                        prettyPrint = true
+                    )
+                    val out = appCtx.contentResolver.openOutputStream(targetUri)
+                        ?: throw IOException("Unable to open destination file for writing.")
+                    out.use { stream ->
+                        stream.write(json.toByteArray(Charsets.UTF_8))
+                        stream.flush()
+                    }
+                }
+                _statusBannerMessage.value = if (isBn) {
+                    "✅ JSON ডাটাবেস ব্যাকআপ সফলভাবে সেভ হয়েছে!"
+                } else {
+                    "✅ JSON database backup saved successfully!"
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
                 _statusBannerMessage.value = if (isBn) {
                     "❌ ব্যাকআপ এক্সপোর্ট ব্যর্থ: ${e.localizedMessage}"
                 } else {
@@ -1696,23 +2095,44 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun importDatabaseFromUri(context: Context, sourceUri: Uri) {
+    fun importDatabaseFromUri(sourceUri: Uri) {
+        importDatabaseFromUri(getApplication<Application>(), sourceUri)
+    }
+
+    fun importDatabaseFromUri(@Suppress("UNUSED_PARAMETER") context: Context, sourceUri: Uri) {
         viewModelScope.launch {
+            val appCtx = getApplication<Application>()
+            val preSettings = currentSettingsSnapshot()
+            val isBn = !preSettings.language.equals("EN", ignoreCase = true)
             try {
                 val result = withContext(Dispatchers.IO) {
-                    val text = context.contentResolver.openInputStream(sourceUri)
-                        ?.bufferedReader(Charsets.UTF_8)
-                        ?.use { it.readText() }
-                        ?: throw IllegalArgumentException("Empty file")
+                    val stream = appCtx.contentResolver.openInputStream(sourceUri)
+                        ?: throw IllegalArgumentException("Empty or unreadable file")
+                    val text = stream.use { input ->
+                        val buffer = ByteArray(8192)
+                        val out = ByteArrayOutputStream()
+                        var totalRead = 0
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read <= 0) break
+                            totalRead += read
+                            if (totalRead > MAX_JSON_IMPORT_BYTES) {
+                                throw IllegalArgumentException("Backup file exceeds maximum 10 MB size limit")
+                            }
+                            out.write(buffer, 0, read)
+                        }
+                        out.toString(Charsets.UTF_8.name())
+                    }
+                    if (text.isBlank()) throw IllegalArgumentException("Empty file")
                     repository.importBackupJson(text)
                 }
-                val currentSettings = uiState.value.settings
-                val isBn = currentSettings.language != "EN"
+                val currentSettings = currentSettingsSnapshot()
+                val postBn = !currentSettings.language.equals("EN", ignoreCase = true)
                 val isInd = currentSettings.accountType.equals("INDIVIDUAL", ignoreCase = true)
                 result.onSuccess { (cCount, tCount) ->
                     _isSyncFailedOfflineMode.value = false
-                    scanExistingCustomersForContactPhotos(context, showBannerOnResult = false)
-                    _statusBannerMessage.value = if (isBn) {
+                    scanExistingCustomersForContactPhotos(appCtx, showBannerOnResult = false)
+                    _statusBannerMessage.value = if (postBn) {
                         val partyUnitBn = if (isInd) "টি হিসাব" else "জন কাস্টমার"
                         "✅ $cCount $partyUnitBn ও $tCount টি লেনদেন রিস্টোর হয়েছে!"
                     } else {
@@ -1720,14 +2140,14 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
                         "✅ Restored $cCount $partyUnitEn & $tCount transactions!"
                     }
                 }.onFailure { err ->
-                    _statusBannerMessage.value = if (isBn) {
+                    _statusBannerMessage.value = if (postBn) {
                         "❌ JSON ইমপোর্ট ত্রুটি: ${err.localizedMessage}"
                     } else {
                         "❌ JSON import error: ${err.localizedMessage}"
                     }
                 }
             } catch (e: Exception) {
-                val isBn = uiState.value.settings.language != "EN"
+                if (e is CancellationException) throw e
                 _statusBannerMessage.value = if (isBn) {
                     "❌ ফাইল পড়তে সমস্যা হয়েছে: ${e.localizedMessage}"
                 } else {
@@ -1738,33 +2158,66 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun createCameraReceiptUri(context: Context): Pair<Uri, String>? {
+        val appCtx = context.applicationContext
         return try {
-            val dir = File(context.filesDir, "receipts").apply { mkdirs() }
+            val dir = File(appCtx.filesDir, "receipts").apply { mkdirs() }
             val file = File(dir, "receipt_${System.currentTimeMillis()}.jpg")
             val uri = FileProvider.getUriForFile(
-                context,
-                "${context.packageName}.fileprovider",
+                appCtx,
+                "${appCtx.packageName}.fileprovider",
                 file
             )
             uri to file.absolutePath
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             null
         }
     }
 
-    suspend fun copyGalleryReceiptToInternalStorage(context: Context, sourceUri: Uri): String? {
-        return withContext(Dispatchers.IO) {
-            try {
-                val dir = File(context.filesDir, "receipts").apply { mkdirs() }
-                val destFile = File(dir, "receipt_${System.currentTimeMillis()}.jpg")
-                context.contentResolver.openInputStream(sourceUri)?.use { input ->
-                    FileOutputStream(destFile).use { output ->
-                        input.copyTo(output)
+    private fun copyStreamBounded(
+        appContext: Context,
+        sourceUri: Uri,
+        destFile: File
+    ): Boolean {
+        val input = appContext.contentResolver.openInputStream(sourceUri) ?: return false
+        return input.use { inStream ->
+            FileOutputStream(destFile).use { outStream ->
+                val buf = ByteArray(8192)
+                var total = 0
+                while (true) {
+                    val read = inStream.read(buf)
+                    if (read <= 0) break
+                    total += read
+                    if (total > MAX_MEDIA_COPY_BYTES) {
+                        throw IOException("Selected image exceeds 15 MB limit")
                     }
+                    outStream.write(buf, 0, read)
                 }
-                destFile.absolutePath
+                outStream.flush()
+            }
+            destFile.exists() && destFile.length() > 0L
+        }
+    }
+
+    suspend fun copyGalleryReceiptToInternalStorage(context: Context, sourceUri: Uri): String? {
+        val appCtx = context.applicationContext
+        return withContext(Dispatchers.IO) {
+            var destFile: File? = null
+            try {
+                val dir = File(appCtx.filesDir, "receipts").apply { mkdirs() }
+                destFile = File(dir, "receipt_${System.currentTimeMillis()}.jpg")
+                if (copyStreamBounded(appCtx, sourceUri, destFile)) {
+                    destFile.absolutePath
+                } else {
+                    destFile.delete()
+                    null
+                }
             } catch (e: Exception) {
-                sourceUri.toString()
+                if (e is CancellationException) {
+                    destFile?.delete()
+                    throw e
+                }
+                destFile?.delete()
+                null
             }
         }
     }
@@ -1774,47 +2227,51 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
         sourceUri: Uri,
         prefix: String = "avatar"
     ): String? {
+        val appCtx = context.applicationContext
         return withContext(Dispatchers.IO) {
+            var destFile: File? = null
             try {
-                val dir = File(context.filesDir, "avatars").apply { mkdirs() }
-                val destFile = File(dir, "${prefix}_${System.currentTimeMillis()}.jpg")
-                val copied = context.contentResolver.openInputStream(sourceUri)?.use { input ->
-                    FileOutputStream(destFile).use { output ->
-                        input.copyTo(output)
-                    }
-                    true
-                } ?: false
-                if (copied && destFile.exists() && destFile.length() > 0L) {
+                val dir = File(appCtx.filesDir, "avatars").apply { mkdirs() }
+                destFile = File(dir, "${prefix}_${System.currentTimeMillis()}.jpg")
+                if (copyStreamBounded(appCtx, sourceUri, destFile)) {
                     destFile.absolutePath
                 } else {
-                    sourceUri.toString()
+                    destFile.delete()
+                    null
                 }
             } catch (e: Exception) {
-                sourceUri.toString()
+                if (e is CancellationException) {
+                    destFile?.delete()
+                    throw e
+                }
+                destFile?.delete()
+                null
             }
         }
     }
 
-    /**
-     * Scans all existing customers in the ledger who have a phone number and no local photo yet,
-     * matches their phone numbers against the device's Contacts address book, and copies any found
-     * contact photos into private local storage on this device (zero cloud sync).
-     */
+    fun scanExistingCustomersForContactPhotos(showBannerOnResult: Boolean = true) {
+        scanExistingCustomersForContactPhotos(getApplication<Application>(), showBannerOnResult)
+    }
+
     fun scanExistingCustomersForContactPhotos(
-        context: Context,
+        @Suppress("UNUSED_PARAMETER") context: Context,
         showBannerOnResult: Boolean = true
     ) {
+        val appCtx = getApplication<Application>()
         val hasPermission = ContextCompat.checkSelfPermission(
-            context,
+            appCtx,
             Manifest.permission.READ_CONTACTS
         ) == PackageManager.PERMISSION_GRANTED
         if (!hasPermission) {
             if (showBannerOnResult) {
-                val isBn = uiState.value.settings.language != "EN"
-                _statusBannerMessage.value = if (isBn) {
-                    "⚠️ কন্টাক্ট ছবি স্ক্যান করতে Contacts পারমিশন প্রয়োজন"
-                } else {
-                    "⚠️ Contacts permission is required to scan contact photos"
+                viewModelScope.launch {
+                    val isBn = !currentSettingsSnapshot().language.equals("EN", ignoreCase = true)
+                    _statusBannerMessage.value = if (isBn) {
+                        "⚠️ কন্টাক্ট ছবি স্ক্যান করতে Contacts পারমিশন প্রয়োজন"
+                    } else {
+                        "⚠️ Contacts permission is required to scan contact photos"
+                    }
                 }
             }
             return
@@ -1832,18 +2289,16 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 if (candidates.isEmpty()) return@withContext 0
 
-                // Preload a normalized suffix map (last 10 digits -> photoUri) from Phone.CONTENT_URI
-                // so numbers with/without country code (+880 vs 017...) match reliably.
-                val suffixPhotoMap = buildContactSuffixPhotoMap(context)
+                val suffixPhotoMap = buildContactSuffixPhotoMap(appCtx)
                 var updated = 0
 
                 for (customer in candidates) {
-                    val photoUriString = queryPhoneLookupPhotoUri(context, customer.phone)
+                    val photoUriString = queryPhoneLookupPhotoUri(appCtx, customer.phone)
                         ?: normalizePhoneSuffix(customer.phone)?.let { suffixPhotoMap[it] }
 
                     if (!photoUriString.isNullOrBlank()) {
                         val savedPath = copyAvatarToInternalStorage(
-                            context = context,
+                            context = appCtx,
                             sourceUri = Uri.parse(photoUriString),
                             prefix = "contact_sync_${customer.id}"
                         )
@@ -1857,8 +2312,8 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
             }
 
             if (showBannerOnResult) {
-                val currentSettings = uiState.value.settings
-                val isBn = currentSettings.language != "EN"
+                val currentSettings = currentSettingsSnapshot()
+                val isBn = !currentSettings.language.equals("EN", ignoreCase = true)
                 val isInd = currentSettings.accountType.equals("INDIVIDUAL", ignoreCase = true)
                 _statusBannerMessage.value = if (matchedCount > 0) {
                     if (isBn) {
@@ -1885,17 +2340,18 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
         prefix: String
     ): String? {
         if (phone.isBlank()) return null
+        val appCtx = context.applicationContext
         val hasPermission = ContextCompat.checkSelfPermission(
-            context,
+            appCtx,
             Manifest.permission.READ_CONTACTS
         ) == PackageManager.PERMISSION_GRANTED
         if (!hasPermission) return null
 
         return withContext(Dispatchers.IO) {
-            val photoUriString = queryPhoneLookupPhotoUri(context, phone)
-                ?: normalizePhoneSuffix(phone)?.let { buildContactSuffixPhotoMap(context)[it] }
+            val photoUriString = queryPhoneLookupPhotoUri(appCtx, phone)
+                ?: normalizePhoneSuffix(phone)?.let { buildContactSuffixPhotoMap(appCtx)[it] }
             if (!photoUriString.isNullOrBlank()) {
-                copyAvatarToInternalStorage(context, Uri.parse(photoUriString), prefix)
+                copyAvatarToInternalStorage(appCtx, Uri.parse(photoUriString), prefix)
             } else {
                 null
             }
@@ -1969,31 +2425,337 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun normalizePhoneSuffix(rawPhone: String?): String? {
         if (rawPhone.isNullOrBlank()) return null
-        val digits = rawPhone.map { ch ->
-            // Also normalize Bengali digits ০-৯ to 0-9!
-            when (ch) {
-                '০' -> '0'
-                '১' -> '1'
-                '২' -> '2'
-                '৩' -> '3'
-                '৪' -> '4'
-                '৫' -> '5'
-                '৬' -> '6'
-                '৭' -> '7'
-                '৮' -> '8'
-                '৯' -> '9'
-                else -> ch
-            }
-        }.filter { it.isDigit() }.joinToString("")
+        val digits = MoneyMath.normalizeBengaliDigitsToAscii(rawPhone)
+            .filter { it.isDigit() }
         if (digits.length < 6) return null
         return if (digits.length >= 10) digits.takeLast(10) else digits
     }
-}
 
-private data class Quintuple<A, B, C, D, E>(
-    val first: A,
-    val second: B,
-    val third: C,
-    val fourth: D,
-    val fifth: E
-)
+    // ==================== 2-WAY PARTY SYNC (CLOUDFLARE WORKERS + D1) ====================
+
+    private fun loadSavedPartySyncProfile(context: Context) {
+        val profile = PartySyncService.getSavedProfile(context)
+        val lastPull = PartySyncService.getLastPullAtMillis(context)
+        if (profile != null) {
+            _partySyncState.value = _partySyncState.value.copy(
+                isSignedIn = true,
+                userId = profile.userId,
+                email = profile.email,
+                displayName = profile.displayName,
+                phone = profile.phone,
+                businessName = profile.businessName,
+                lastPullAtMillis = lastPull
+            )
+        }
+    }
+
+    fun setPendingDeepLinkInviteCode(code: String?) {
+        val clean = code?.let { PartySyncService.normalizeInviteCode(it) }?.takeIf { it.isNotBlank() }
+        _partySyncState.value = _partySyncState.value.copy(pendingDeepLinkInviteCode = clean)
+    }
+
+    fun consumePendingDeepLinkInviteCode() {
+        _partySyncState.value = _partySyncState.value.copy(pendingDeepLinkInviteCode = null)
+    }
+
+    fun signInPartySync(
+        email: String,
+        phone: String,
+        businessName: String,
+        onNeedsConsentIntent: (Intent) -> Unit,
+        onComplete: (Boolean) -> Unit = {}
+    ) {
+        val appCtx = getApplication<Application>()
+        viewModelScope.launch {
+            _partySyncState.value = _partySyncState.value.copy(isBusy = true)
+            val isBn = !currentSettingsSnapshot().language.equals("EN", ignoreCase = true)
+            val currency = currentSettingsSnapshot().currencySymbol.ifBlank { "৳" }
+            when (val tokenRes = PartySyncService.acquireBasicGoogleToken(appCtx, email)) {
+                is PartyGoogleTokenResult.NeedsConsent -> {
+                    suppressNextAutoLock()
+                    _partySyncState.value = _partySyncState.value.copy(isBusy = false)
+                    onNeedsConsentIntent(tokenRes.intent)
+                    onComplete(false)
+                }
+                is PartyGoogleTokenResult.Error -> {
+                    _partySyncState.value = _partySyncState.value.copy(isBusy = false)
+                    _statusBannerMessage.value = tokenRes.message
+                    onComplete(false)
+                }
+                is PartyGoogleTokenResult.Token -> {
+                    val authRes = PartySyncService.authenticateWithGoogle(
+                        context = appCtx,
+                        googleAccessToken = tokenRes.accessToken,
+                        phone = phone,
+                        businessName = businessName,
+                        currencySymbol = currency
+                    )
+                    authRes.fold(
+                        onSuccess = { profile ->
+                            _partySyncState.value = _partySyncState.value.copy(
+                                isSignedIn = true,
+                                userId = profile.userId,
+                                email = profile.email,
+                                displayName = profile.displayName,
+                                phone = profile.phone,
+                                businessName = profile.businessName,
+                                isBusy = false
+                            )
+                            if (businessName.isNotBlank() || phone.isNotBlank()) {
+                                val currSettings = currentSettingsSnapshot()
+                                repository.updateBusinessSettings(
+                                    businessName = businessName.ifBlank { currSettings.businessName },
+                                    ownerPhone = phone.ifBlank { currSettings.ownerPhone },
+                                    currencySymbol = currSettings.currencySymbol
+                                )
+                            }
+                            _statusBannerMessage.value = if (isBn) {
+                                "✅ ২-ওয়ে পার্টি সিঙ্ক চালু হয়েছে (${profile.email})"
+                            } else {
+                                "✅ 2-Way Party Sync signed in (${profile.email})"
+                            }
+                            onComplete(true)
+                            pullPartySyncDelta(showBanner = false)
+                        },
+                        onFailure = { err ->
+                            _partySyncState.value = _partySyncState.value.copy(isBusy = false)
+                            _statusBannerMessage.value = err.localizedMessage ?: "Party Sync login failed"
+                            onComplete(false)
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    fun updatePartySyncProfile(phone: String, businessName: String) {
+        val appCtx = getApplication<Application>()
+        viewModelScope.launch {
+            _partySyncState.value = _partySyncState.value.copy(isBusy = true)
+            val curr = currentSettingsSnapshot()
+            val isBn = !curr.language.equals("EN", ignoreCase = true)
+            val res = PartySyncService.updateProfile(
+                context = appCtx,
+                phone = phone,
+                businessName = businessName,
+                currencySymbol = curr.currencySymbol.ifBlank { "৳" }
+            )
+            res.fold(
+                onSuccess = { profile ->
+                    _partySyncState.value = _partySyncState.value.copy(
+                        phone = profile.phone,
+                        businessName = profile.businessName,
+                        displayName = profile.displayName,
+                        isBusy = false
+                    )
+                    _statusBannerMessage.value = if (isBn) {
+                        "✅ পার্টি সিঙ্ক প্রোফাইল আপডেট হয়েছে"
+                    } else {
+                        "✅ Party Sync profile updated"
+                    }
+                },
+                onFailure = { err ->
+                    _partySyncState.value = _partySyncState.value.copy(isBusy = false)
+                    _statusBannerMessage.value = err.localizedMessage ?: "Profile update failed"
+                }
+            )
+        }
+    }
+
+    fun signOutPartySync() {
+        val appCtx = getApplication<Application>()
+        PartySyncService.signOut(appCtx)
+        _partySyncState.value = PartySyncUiState()
+        val isBn = !uiState.value.settings.language.equals("EN", ignoreCase = true)
+        _statusBannerMessage.value = if (isBn) "পার্টি সিঙ্ক লগআউট সম্পন্ন" else "Signed out of Party Sync"
+    }
+
+    fun lookupPartyByPhone(phone: String, onResult: (PartyLookupResult) -> Unit) {
+        val appCtx = getApplication<Application>()
+        viewModelScope.launch {
+            val res = PartySyncService.lookupUserByPhone(appCtx, phone)
+            onResult(res.getOrDefault(PartyLookupResult(false)))
+        }
+    }
+
+    fun shareCustomerWithPartySync(
+        customerId: Long,
+        sendLinkRequest: Boolean,
+        onResult: (Result<ShareLedgerOutcome>) -> Unit
+    ) {
+        val appCtx = getApplication<Application>()
+        viewModelScope.launch {
+            _partySyncState.value = _partySyncState.value.copy(isBusy = true)
+            val ensured = repository.ensureCustomerAndTransactionsHaveUuids(customerId)
+            if (ensured == null) {
+                _partySyncState.value = _partySyncState.value.copy(isBusy = false)
+                onResult(Result.failure(IllegalStateException("Customer not found")))
+                return@launch
+            }
+            val (customer, txs) = ensured
+            val curr = currentSettingsSnapshot()
+            val res = PartySyncService.shareLedger(
+                context = appCtx,
+                customer = customer,
+                transactions = txs,
+                currencySymbol = curr.currencySymbol.ifBlank { "৳" },
+                sendLinkRequest = sendLinkRequest
+            )
+            res.onSuccess { outcome ->
+                repository.updateCustomerShareInfo(customerId, outcome.ledger)
+            }
+            _partySyncState.value = _partySyncState.value.copy(isBusy = false)
+            onResult(res)
+        }
+    }
+
+    fun joinSharedLedgerByCode(inviteCode: String, onComplete: (Boolean) -> Unit = {}) {
+        val appCtx = getApplication<Application>()
+        viewModelScope.launch {
+            val cleanCode = PartySyncService.normalizeInviteCode(inviteCode)
+            val isBn = !currentSettingsSnapshot().language.equals("EN", ignoreCase = true)
+            if (cleanCode.length < 4) {
+                _statusBannerMessage.value = if (isBn) "সঠিক ইনভাইট কোড লিখুন" else "Enter a valid invite code"
+                onComplete(false)
+                return@launch
+            }
+            _partySyncState.value = _partySyncState.value.copy(isBusy = true)
+            val localUuid = java.util.UUID.randomUUID().toString()
+            val res = PartySyncService.joinLedger(appCtx, cleanCode, localUuid)
+            res.fold(
+                onSuccess = { outcome ->
+                    val myUid = _partySyncState.value.userId
+                    repository.applyRemotePartySyncDelta(
+                        ledgers = listOf(outcome.ledger),
+                        transactions = outcome.transactions,
+                        myUserId = myUid
+                    )
+                    _partySyncState.value = _partySyncState.value.copy(
+                        isBusy = false,
+                        pendingDeepLinkInviteCode = null
+                    )
+                    _statusBannerMessage.value = if (isBn) {
+                        "✅ '${outcome.ledger.ownerDisplayName}'-এর সাথে ২-ওয়ে খাতা যুক্ত হয়েছে"
+                    } else {
+                        "✅ Linked 2-way ledger with '${outcome.ledger.ownerDisplayName}'"
+                    }
+                    onComplete(true)
+                },
+                onFailure = { err ->
+                    _partySyncState.value = _partySyncState.value.copy(isBusy = false)
+                    _statusBannerMessage.value = err.localizedMessage ?: "Failed to join ledger"
+                    onComplete(false)
+                }
+            )
+        }
+    }
+
+    fun respondToIncomingLinkRequest(ledgerId: String, accept: Boolean) {
+        val appCtx = getApplication<Application>()
+        viewModelScope.launch {
+            _partySyncState.value = _partySyncState.value.copy(isBusy = true)
+            val localUuid = java.util.UUID.randomUUID().toString()
+            val res = PartySyncService.respondToRequest(appCtx, ledgerId, accept, localUuid)
+            val isBn = !currentSettingsSnapshot().language.equals("EN", ignoreCase = true)
+            res.fold(
+                onSuccess = { outcome ->
+                    if (accept) {
+                        repository.applyRemotePartySyncDelta(
+                            ledgers = listOf(outcome.ledger),
+                            transactions = outcome.transactions,
+                            myUserId = _partySyncState.value.userId
+                        )
+                    }
+                    val remaining = _partySyncState.value.incomingRequests.filterNot { it.ledgerId == ledgerId }
+                    _partySyncState.value = _partySyncState.value.copy(
+                        isBusy = false,
+                        incomingRequests = remaining
+                    )
+                    _statusBannerMessage.value = if (accept) {
+                        if (isBn) "✅ খাতা রিকোয়েস্ট গৃহীত হয়েছে" else "✅ Ledger link request accepted"
+                    } else {
+                        if (isBn) "রিকোয়েস্ট বাতিল করা হয়েছে" else "Link request declined"
+                    }
+                },
+                onFailure = { err ->
+                    _partySyncState.value = _partySyncState.value.copy(isBusy = false)
+                    _statusBannerMessage.value = err.localizedMessage ?: "Request update failed"
+                }
+            )
+        }
+    }
+
+    fun confirmOrDisputeSharedTransaction(transactionId: Long, confirm: Boolean) {
+        val appCtx = getApplication<Application>()
+        viewModelScope.launch {
+            val tx = repository.ensureTransactionUuid(transactionId) ?: return@launch
+            val customer = repository.getCustomerByIdSnapshot(tx.customerId) ?: return@launch
+            val ledgerId = customer.sharedLedgerId ?: return@launch
+            val res = PartySyncService.confirmTransaction(appCtx, ledgerId, tx.uuid, confirm)
+            val isBn = !currentSettingsSnapshot().language.equals("EN", ignoreCase = true)
+            res.fold(
+                onSuccess = { status ->
+                    repository.updateTransactionSyncStatus(transactionId, status)
+                    _statusBannerMessage.value = if (confirm) {
+                        if (isBn) "✅ লেনদেনটি নিশ্চিত করা হয়েছে" else "✅ Entry confirmed"
+                    } else {
+                        if (isBn) "⚠️ লেনদেনটিতে আপত্তি জানানো হয়েছে" else "⚠️ Entry marked as disputed"
+                    }
+                },
+                onFailure = { err ->
+                    _statusBannerMessage.value = err.localizedMessage ?: "Could not update status"
+                }
+            )
+        }
+    }
+
+    private suspend fun pushSingleTransactionToPartySync(
+        ledgerId: String,
+        tx: TransactionEntity,
+        isDeleted: Boolean
+    ) {
+        val appCtx = getApplication<Application>()
+        val safeTx = if (tx.uuid.isBlank()) {
+            repository.ensureTransactionUuid(tx.id) ?: tx
+        } else {
+            tx
+        }
+        PartySyncService.pushTransaction(appCtx, ledgerId, safeTx, isDeleted)
+    }
+
+    fun pullPartySyncDelta(showBanner: Boolean = true) {
+        val appCtx = getApplication<Application>()
+        if (!_partySyncState.value.isSignedIn || !checkIsOnline()) return
+        viewModelScope.launch {
+            val since = PartySyncService.getLastPullAtMillis(appCtx)
+            val res = PartySyncService.pullDelta(appCtx, since)
+            val isBn = !currentSettingsSnapshot().language.equals("EN", ignoreCase = true)
+            res.fold(
+                onSuccess = { outcome ->
+                    val applied = repository.applyRemotePartySyncDelta(
+                        ledgers = outcome.ledgers,
+                        transactions = outcome.transactions,
+                        myUserId = _partySyncState.value.userId
+                    )
+                    PartySyncService.saveLastPullAtMillis(appCtx, outcome.serverTime)
+                    _partySyncState.value = _partySyncState.value.copy(
+                        incomingRequests = outcome.incomingRequests,
+                        lastPullAtMillis = outcome.serverTime
+                    )
+                    if (showBanner) {
+                        _statusBannerMessage.value = if (isBn) {
+                            "✅ পার্টি সিঙ্ক সম্পন্ন ($applied টি আপডেট)"
+                        } else {
+                            "✅ Party sync complete ($applied updates)"
+                        }
+                    }
+                },
+                onFailure = { err ->
+                    if (showBanner) {
+                        _statusBannerMessage.value = err.localizedMessage ?: "Party sync pull failed"
+                    }
+                }
+            )
+        }
+    }
+}

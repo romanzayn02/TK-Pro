@@ -1,6 +1,8 @@
 package com.example.ui
 
-import java.text.DecimalFormat
+import com.example.data.MoneyMath
+import java.math.BigDecimal
+import java.math.RoundingMode
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -86,7 +88,7 @@ data class AppStrings(
 object LocalizationProvider {
 
     fun getStrings(lang: String, accountType: String = "BUSINESS"): AppStrings {
-        val isBn = lang != "EN"
+        val isBn = !lang.equals("EN", ignoreCase = true)
         val isInd = accountType.equals("INDIVIDUAL", ignoreCase = true)
         return if (isBn) {
             AppStrings(
@@ -219,7 +221,7 @@ object LocalizationProvider {
                 businessBrandingTitle = if (isInd) "Personal Profile & Currency" else "Business Profile & Currency",
                 businessNameLabel = if (isInd) "Your Full Name" else "Business Name",
                 ownerPhoneLabel = if (isInd) "Your Phone Number" else "Business Phone Number",
-                currencySymbolLabel = "Currency Symbol (৳, Tk, $)",
+                currencySymbolLabel = "Currency Symbol (BDT, Tk, $)",
                 saveBrandingButton = if (isInd) "Update Profile" else "Update Business Info",
                 categoriesSectionTitle = "Custom Transaction Categories",
                 newCategoryPlaceholder = "Enter new category...",
@@ -251,11 +253,44 @@ object LocalizationProvider {
         }
     }
 
-    private val numberFormat = DecimalFormat("#,##,##0.##")
+    /**
+     * Thread-safe, locale-independent South Asian (lakh/crore) currency formatter.
+     * Groups the last 3 integer digits, then every 2 digits (e.g. 100000 -> 1,00,000).
+     */
+    fun formatIndianNumber(amount: Double): String {
+        if (!amount.isFinite()) return "0"
+        val rounded = BigDecimal.valueOf(abs(amount))
+            .setScale(2, RoundingMode.HALF_UP)
+            .stripTrailingZeros()
+        val plain = if (rounded.scale() < 0) {
+            rounded.setScale(0).toPlainString()
+        } else {
+            rounded.toPlainString()
+        }
+        val dotIndex = plain.indexOf('.')
+        val intPart = if (dotIndex >= 0) plain.substring(0, dotIndex) else plain
+        val fracPart = if (dotIndex >= 0) plain.substring(dotIndex) else ""
+
+        val groupedInt = if (intPart.length <= 3) {
+            intPart
+        } else {
+            val lastThree = intPart.substring(intPart.length - 3)
+            val remaining = intPart.substring(0, intPart.length - 3)
+            val sb = StringBuilder()
+            var i = remaining.length
+            while (i > 0) {
+                val start = (i - 2).coerceAtLeast(0)
+                if (sb.isNotEmpty()) sb.insert(0, ',')
+                sb.insert(0, remaining.substring(start, i))
+                i -= 2
+            }
+            "$sb,$lastThree"
+        }
+        return "$groupedInt$fracPart"
+    }
 
     fun formatAmount(amount: Double, currencySymbol: String, useBengaliDigits: Boolean): String {
-        val clean = abs(amount)
-        val formatted = numberFormat.format(clean)
+        val formatted = formatIndianNumber(amount)
         val localizedDigits = if (useBengaliDigits) toBengaliDigits(formatted) else formatted
         return "$currencySymbol $localizedDigits"
     }
@@ -320,181 +355,185 @@ object LocalizationProvider {
         currencySymbol: String,
         businessName: String,
         ownerPhone: String,
-        isCreditMode: Boolean = balanceAmount < -0.001,
+        isCreditMode: Boolean = balanceAmount <= -MoneyMath.BALANCE_EPSILON,
         lastTxAmount: Double? = null,
         isBn: Boolean = true,
         lastTxType: String? = null
     ): List<Pair<String, String>> {
-        val bnShopAt = if (businessName.isNotBlank()) "'$businessName'-এ" else "আমাদের হিসাবে"
-        val bnShopPossessive = if (businessName.isNotBlank()) "'$businessName'-এর" else "আমাদের"
-        val enShopAt = if (businessName.isNotBlank()) "at '$businessName'" else "with us"
-        val enShopWith = if (businessName.isNotBlank()) "with '$businessName'" else "with us"
-        val enShopFrom = if (businessName.isNotBlank()) "from '$businessName'" else "from us"
-        val enShopRecords = if (businessName.isNotBlank()) "per '$businessName' records" else "per our records"
+        val bnShopAt = if (businessName.isNotBlank()) "‘$businessName’" else "আমাদের হিসাবে"
+        val bnShopFrom = if (businessName.isNotBlank()) "‘$businessName’-এর পক্ষ থেকে" else "আমাদের পক্ষ থেকে"
+        val enShopAt = if (businessName.isNotBlank()) "at $businessName" else "with us"
+        val enShopFrom = if (businessName.isNotBlank()) "from $businessName" else "from us"
+        val enShopRecords = if (businessName.isNotBlank()) "$businessName records" else "our records"
 
         val contactSuffix = if (ownerPhone.isNotBlank()) {
-            if (isBn) " যোগাযোগ: $ownerPhone।" else " Contact: $ownerPhone."
+            if (isBn) "\nযোগাযোগ: ${toBengaliDigits(ownerPhone)}" else "\nContact: $ownerPhone"
         } else {
             ""
         }
         val cleanBalance = if (isBn) {
-            toBengaliDigits(numberFormat.format(abs(balanceAmount)))
+            toBengaliDigits(formatIndianNumber(balanceAmount))
         } else {
-            numberFormat.format(abs(balanceAmount))
+            formatIndianNumber(balanceAmount)
         }
 
         val expectedType = if (isCreditMode) "CREDIT" else "DEBIT"
         val matchingTxAmount = lastTxAmount
             ?.takeIf { it > 0.0 && (lastTxType == null || lastTxType.equals(expectedType, ignoreCase = true)) }
             ?.let { amt ->
-                if (isBn) toBengaliDigits(numberFormat.format(abs(amt))) else numberFormat.format(abs(amt))
+                if (isBn) toBengaliDigits(formatIndianNumber(amt)) else formatIndianNumber(amt)
             }
 
-        // Written strictly from the recipient's perspective
+        val isReceivable = balanceAmount >= MoneyMath.BALANCE_EPSILON
+        val isPayable = balanceAmount <= -MoneyMath.BALANCE_EPSILON
+
         val currentStatusText = when {
-            balanceAmount > 0.001 -> if (isBn) {
-                "আপনার বর্তমান বকেয়া: $currencySymbol $cleanBalance।"
+            isReceivable -> if (isBn) {
+                "বর্তমান মোট বকেয়া: $currencySymbol $cleanBalance।"
             } else {
-                "Your current due balance is $currencySymbol $cleanBalance."
+                "Current due balance: $currencySymbol $cleanBalance."
             }
-            balanceAmount < -0.001 -> if (isBn) {
-                "আমাদের কাছে আপনার জমা রয়েছে: $currencySymbol $cleanBalance।"
+            isPayable -> if (isBn) {
+                "আমাদের কাছে আপনার অগ্রিম জমা: $currencySymbol $cleanBalance।"
             } else {
-                "Your advance credit balance with us is $currencySymbol $cleanBalance."
+                "Your advance credit with us: $currencySymbol $cleanBalance."
             }
             else -> if (isBn) {
-                "বর্তমানে আপনার হিসাব সম্পূর্ণ পরিশোধিত (বকেয়া: $currencySymbol ০)।"
+                "আপনার সব হিসাব বর্তমানে পরিশোধিত (বকেয়া: $currencySymbol ০)।"
             } else {
-                "Your account is currently settled (Due: $currencySymbol 0)."
+                "Your account is completely settled (Due: $currencySymbol 0)."
             }
         }
 
         return if (!isCreditMode) {
-            // DEBIT / DUE TEMPLATES
             if (isBn) {
                 val primaryMsg = when {
-                    balanceAmount > 0.001 ->
-                        "প্রিয় $customerName, আসসালামু আলাইকুম। $bnShopAt আপনার বর্তমান বকেয়া রয়েছে $currencySymbol $cleanBalance। সুবিধামতো সময়ে বকেয়া পরিশোধ করার জন্য বিনীত অনুরোধ করা হলো।$contactSuffix"
-                    balanceAmount < -0.001 ->
-                        "প্রিয় $customerName, আসসালামু আলাইকুম। $bnShopPossessive হিসাব অনুযায়ী বর্তমানে আপনার কোনো বকেয়া নেই; বরং আমাদের কাছে আপনার $currencySymbol $cleanBalance জমা রয়েছে।$contactSuffix"
+                    isReceivable ->
+                        "আসসালামু আলাইকুম, $customerName।\n$bnShopFrom বিনীত স্মরণ—আপনার বর্তমান বকেয়া $currencySymbol $cleanBalance। আপনার সুবিধামতো সময়ে পরিশোধ করার অনুরোধ রইল। ধন্যবাদ।$contactSuffix"
+                    isPayable ->
+                        "আসসালামু আলাইকুম, $customerName।\n$bnShopAt-এর হিসাব অনুযায়ী বর্তমানে আপনার কোনো বকেয়া নেই; বরং আমাদের কাছে আপনার $currencySymbol $cleanBalance অগ্রিম জমা রয়েছে। ধন্যবাদ।$contactSuffix"
                     else ->
-                        "প্রিয় $customerName, আসসালামু আলাইকুম। $bnShopAt আপনার সকল হিসাব বর্তমানে পরিশোধিত রয়েছে (বকেয়া: $currencySymbol ০)। ধন্যবাদ!$contactSuffix"
+                        "আসসালামু আলাইকুম, $customerName।\n$bnShopAt-এ আপনার সকল লেনদেন সম্পূর্ণ পরিশোধিত (বকেয়া: $currencySymbol ০)। আমাদের সাথে থাকার জন্য ধন্যবাদ!$contactSuffix"
                 }
 
                 val entryMsg = if (matchingTxAmount != null) {
-                    "প্রিয় $customerName, $bnShopAt আপনার নামে $currencySymbol $matchingTxAmount নতুন বাকি লেখা হয়েছে। $currentStatusText$contactSuffix"
+                    "প্রিয় $customerName,\n$bnShopAt-এ আপনার হিসাবে $currencySymbol $matchingTxAmount নতুন বাকি যুক্ত হয়েছে।\n$currentStatusText$contactSuffix"
                 } else {
-                    "প্রিয় $customerName, $bnShopAt আপনার হিসাব আপডেট করা হয়েছে। $currentStatusText$contactSuffix"
+                    "প্রিয় $customerName,\n$bnShopAt-এ আপনার হিসাব হালনাগাদ করা হয়েছে।\n$currentStatusText$contactSuffix"
                 }
 
-                val thirdTitleAndMsg = if (balanceAmount > 0.001) {
-                    "জরুরি তাগাদা" to
-                        "সম্মানিত $customerName, $bnShopAt আপনার বকেয়া $currencySymbol $cleanBalance দ্রুত পরিশোধ করার জন্য অনুরোধ জানানো হচ্ছে। নগদ, বিকাশ বা নগদ অ্যাপে পরিশোধ করতে পারেন।$contactSuffix ধন্যবাদ।"
+                val walletHint = if (currencySymbol.trim() == "৳") {
+                    " চাইলে নগদ, বিকাশ বা নগদ অ্যাপে পরিশোধ করতে পারেন।"
                 } else {
-                    "হিসাব বিবরণী" to
-                        "প্রিয় $customerName, $bnShopPossessive সাথে আপনার বর্তমান হিসাব আপডেট: $currentStatusText আমাদের সাথে লেনদেনের জন্য ধন্যবাদ।$contactSuffix"
+                    ""
+                }
+                val thirdTitleAndMsg = if (isReceivable) {
+                    "জরুরি বকেয়া বার্তা" to
+                        "সম্মানিত $customerName,\n$bnShopAt-এ আপনার বকেয়া $currencySymbol $cleanBalance দ্রুত পরিশোধ করলে খুব উপকার হয়।$walletHint সহযোগিতার জন্য আন্তরিক ধন্যবাদ।$contactSuffix"
+                } else {
+                    "হিসাবের সারসংক্ষেপ" to
+                        "প্রিয় $customerName,\n$bnShopFrom আপনার সর্বশেষ হিসাব: $currentStatusText সাথে থাকার জন্য ধন্যবাদ।$contactSuffix"
                 }
 
                 val primaryTitle = when {
-                    balanceAmount > 0.001 -> "বকেয়া তাগাদা"
-                    balanceAmount < -0.001 -> "হিসাব তথ্য"
+                    isReceivable -> "বকেয়া অনুরোধ"
+                    isPayable -> "অগ্রিম জমা তথ্য"
                     else -> "হিসাব পরিশোধিত"
                 }
 
                 listOf(
                     primaryTitle to primaryMsg,
-                    "নতুন বাকি হিসাব" to entryMsg,
+                    "নতুন বাকি রশিদ" to entryMsg,
                     thirdTitleAndMsg
                 )
             } else {
                 val primaryMsg = when {
-                    balanceAmount > 0.001 ->
-                        "Dear $customerName, your current due balance $enShopWith is $currencySymbol $cleanBalance. Kindly settle it at your convenience.$contactSuffix"
-                    balanceAmount < -0.001 ->
-                        "Dear $customerName, $enShopRecords, you have no due balance — you currently have an advance credit of $currencySymbol $cleanBalance with us.$contactSuffix"
+                    isReceivable ->
+                        "Hello $customerName,\nA polite reminder $enShopFrom: your current due balance is $currencySymbol $cleanBalance. Kindly clear it at your convenience. Thank you!$contactSuffix"
+                    isPayable ->
+                        "Hello $customerName,\nPer $enShopRecords, you have no due balance — you hold an advance credit of $currencySymbol $cleanBalance with us. Thank you!$contactSuffix"
                     else ->
-                        "Dear $customerName, your account $enShopWith is completely settled with no due balance ($currencySymbol 0). Thank you!$contactSuffix"
+                        "Hello $customerName,\nYour account $enShopAt is completely settled with zero balance ($currencySymbol 0). Thank you for your business!$contactSuffix"
                 }
 
                 val entryMsg = if (matchingTxAmount != null) {
-                    "Dear $customerName, an amount of $currencySymbol $matchingTxAmount has been added to your due balance $enShopAt. $currentStatusText$contactSuffix"
+                    "Dear $customerName,\nA new due of $currencySymbol $matchingTxAmount has been recorded $enShopAt.\n$currentStatusText$contactSuffix"
                 } else {
-                    "Dear $customerName, your account ledger $enShopAt has been updated. $currentStatusText$contactSuffix"
+                    "Dear $customerName,\nYour ledger account $enShopAt has been updated.\n$currentStatusText$contactSuffix"
                 }
 
-                val thirdTitleAndMsg = if (balanceAmount > 0.001) {
-                    "Urgent Reminder" to
-                        "Dear $customerName, please settle your overdue balance of $currencySymbol $cleanBalance $enShopWith as soon as possible.$contactSuffix Thank you."
+                val thirdTitleAndMsg = if (isReceivable) {
+                    "Priority Reminder" to
+                        "Dear $customerName,\nWe kindly request you to settle your pending balance of $currencySymbol $cleanBalance $enShopAt at the earliest. Thank you for your cooperation!$contactSuffix"
                 } else {
                     "Account Summary" to
-                        "Dear $customerName, here is your ledger summary $enShopFrom: $currentStatusText Thank you!$contactSuffix"
+                        "Dear $customerName,\nLatest ledger summary $enShopFrom: $currentStatusText Thank you!$contactSuffix"
                 }
 
                 val primaryTitle = when {
-                    balanceAmount > 0.001 -> "Due Reminder"
-                    balanceAmount < -0.001 -> "Balance Notice"
+                    isReceivable -> "Friendly Reminder"
+                    isPayable -> "Credit Notice"
                     else -> "Account Settled"
                 }
 
                 listOf(
                     primaryTitle to primaryMsg,
-                    "New Due Entry" to entryMsg,
+                    "New Due Notice" to entryMsg,
                     thirdTitleAndMsg
                 )
             }
         } else {
-            // CREDIT / PAYMENT RECEIVED TEMPLATES
             if (isBn) {
                 val paymentReceivedMsg = if (matchingTxAmount != null) {
-                    "প্রিয় $customerName, $bnShopAt আপনার দেওয়া $currencySymbol $matchingTxAmount জমা হিসেবে গ্রহণ করা হয়েছে। ধন্যবাদ! $currentStatusText$contactSuffix"
+                    "প্রিয় $customerName,\nআপনার দেওয়া $currencySymbol $matchingTxAmount ($bnShopAt) সাদরে গ্রহণ করা হয়েছে। ধন্যবাদ!\n$currentStatusText$contactSuffix"
                 } else {
-                    "প্রিয় $customerName, $bnShopAt আপনার জমা ও লেনদেন হিসাব আপডেট করা হয়েছে। ধন্যবাদ! $currentStatusText$contactSuffix"
+                    "প্রিয় $customerName,\n$bnShopAt-এ আপনার জমা ও পরিশোধের হিসাব হালনাগাদ করা হয়েছে। ধন্যবাদ!\n$currentStatusText$contactSuffix"
                 }
 
                 val secondTitleAndMsg = when {
-                    balanceAmount < -0.001 ->
-                        "আপনার জমা তথ্য" to
-                            "প্রিয় $customerName, আসসালামু আলাইকুম। $bnShopPossessive হিসাব অনুযায়ী আমাদের কাছে আপনার $currencySymbol $cleanBalance জমা রয়েছে। শীঘ্রই তা পরিশোধ করা হবে।$contactSuffix"
-                    balanceAmount > 0.001 ->
-                        "অবশিষ্ট বকেয়া" to
-                            "প্রিয় $customerName, জমার পর $bnShopAt আপনার অবশিষ্ট বকেয়া রয়েছে $currencySymbol $cleanBalance। সুবিধামতো সময়ে বাকি টাকা পরিশোধ করার অনুরোধ রইল।$contactSuffix"
+                    isPayable ->
+                        "অগ্রিম জমার হিসাব" to
+                            "আসসালামু আলাইকুম, $customerName।\n$bnShopAt-এর হিসাব অনুযায়ী আমাদের কাছে আপনার $currencySymbol $cleanBalance জমা রয়েছে। প্রয়োজনমতো সমন্বয় বা পরিশোধ করা হবে। ধন্যবাদ।$contactSuffix"
+                    isReceivable ->
+                        "জমার পর অবশিষ্ট" to
+                            "প্রিয় $customerName,\nসর্বশেষ জমার পর $bnShopAt-এ আপনার অবশিষ্ট বকেয়া $currencySymbol $cleanBalance। সুবিধামতো সময়ে বাকি অংশ পরিশোধ করার অনুরোধ রইল।$contactSuffix"
                     else ->
-                        "হিসাব পরিশোধিত" to
-                            "প্রিয় $customerName, আপনার সকল বকেয়া পরিশোধ হওয়ায় $bnShopAt আপনার বর্তমান বকেয়া $currencySymbol ০। আমাদের সাথে থাকার জন্য ধন্যবাদ!$contactSuffix"
+                        "সম্পূর্ণ পরিশোধিত" to
+                            "প্রিয় $customerName,\nসম্পূর্ণ টাকা পরিশোধ হওয়ায় $bnShopAt-এ আপনার কোনো বকেয়া নেই ($currencySymbol ০)। আন্তরিক ধন্যবাদ!$contactSuffix"
                 }
 
                 val summaryMsg =
-                    "প্রিয় $customerName, $bnShopAt আপনার সর্বশেষ হিসাব বিবরণী: $currentStatusText আমাদের সাথে লেনদেনের জন্য ধন্যবাদ।$contactSuffix"
+                    "প্রিয় $customerName,\n$bnShopFrom আপনার বর্তমান হিসাব: $currentStatusText আমাদের সাথে লেনদেনের জন্য ধন্যবাদ।$contactSuffix"
 
                 listOf(
-                    "জমা প্রাপ্তি" to paymentReceivedMsg,
+                    "জমা প্রাপ্তি রশিদ" to paymentReceivedMsg,
                     secondTitleAndMsg,
-                    "হিসাব বিবরণী" to summaryMsg
+                    "হিসাবের সারসংক্ষেপ" to summaryMsg
                 )
             } else {
                 val paymentReceivedMsg = if (matchingTxAmount != null) {
-                    "Dear $customerName, thank you! We have received your payment of $currencySymbol $matchingTxAmount $enShopAt. $currentStatusText$contactSuffix"
+                    "Dear $customerName,\nThank you! We received your payment of $currencySymbol $matchingTxAmount $enShopAt.\n$currentStatusText$contactSuffix"
                 } else {
-                    "Dear $customerName, your payment and ledger records $enShopAt have been updated. Thank you! $currentStatusText$contactSuffix"
+                    "Dear $customerName,\nYour payment records $enShopAt have been updated. Thank you!\n$currentStatusText$contactSuffix"
                 }
 
                 val secondTitleAndMsg = when {
-                    balanceAmount < -0.001 ->
-                        "Credit Balance Notice" to
-                            "Dear $customerName, $enShopRecords, we hold an advance credit balance of $currencySymbol $cleanBalance for you, which will be settled soon.$contactSuffix"
-                    balanceAmount > 0.001 ->
-                        "Remaining Due" to
-                            "Dear $customerName, following your recent payment, your remaining due balance $enShopAt is $currencySymbol $cleanBalance. Thank you!$contactSuffix"
+                    isPayable ->
+                        "Advance Credit Notice" to
+                            "Hello $customerName,\nPer $enShopRecords, you have an advance credit of $currencySymbol $cleanBalance with us, which will be adjusted or settled promptly.$contactSuffix"
+                    isReceivable ->
+                        "Updated Balance" to
+                            "Dear $customerName,\nFollowing your recent payment $enShopAt, your remaining due balance is $currencySymbol $cleanBalance. Thank you!$contactSuffix"
                     else ->
                         "Account Settled" to
-                            "Dear $customerName, all dues are cleared and your current due balance $enShopAt is $currencySymbol 0. Thank you!$contactSuffix"
+                            "Dear $customerName,\nAll dues $enShopAt are cleared and your balance is $currencySymbol 0. Thank you for settling promptly!$contactSuffix"
                 }
 
                 val summaryMsg =
-                    "Dear $customerName, here is your latest balance update $enShopFrom: $currentStatusText Thank you!$contactSuffix"
+                    "Dear $customerName,\nLatest ledger summary $enShopFrom: $currentStatusText Thank you!$contactSuffix"
 
                 listOf(
-                    "Payment Received" to paymentReceivedMsg,
+                    "Payment Receipt" to paymentReceivedMsg,
                     secondTitleAndMsg,
                     "Account Summary" to summaryMsg
                 )

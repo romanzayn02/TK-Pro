@@ -86,9 +86,25 @@ class ExampleRobolectricTest {
         assertTrue(backupJson.contains("রহিম স্টোর"))
         assertTrue(backupJson.contains("BKASH"))
 
+        // Assert actual computed Room debit, credit, and net balance before backup restore
+        fun computeTotals(txs: List<com.example.data.TransactionEntity>): Triple<Double, Double, Double> {
+            val debit = com.example.data.MoneyMath.sumExact(txs.filter { it.type == "DEBIT" }.map { it.amount })
+            val credit = com.example.data.MoneyMath.sumExact(txs.filter { it.type == "CREDIT" }.map { it.amount })
+            return Triple(debit, credit, com.example.data.MoneyMath.subtractExact(debit, credit))
+        }
+        val beforeTotals = computeTotals(repository.getAllTransactionsSnapshot().filter { it.customerId == cId })
+        assertEquals(5000.0, beforeTotals.first, 0.0)
+        assertEquals(2000.0, beforeTotals.second, 0.0)
+        assertEquals(3000.0, beforeTotals.third, 0.0)
+
         val restoreResult = repository.importBackupJson(backupJson)
         assertTrue(restoreResult.isSuccess)
         assertEquals(1 to 2, restoreResult.getOrNull())
+
+        val afterTotals = computeTotals(repository.getAllTransactionsSnapshot().filter { it.customerId == cId })
+        assertEquals(5000.0, afterTotals.first, 0.0)
+        assertEquals(2000.0, afterTotals.second, 0.0)
+        assertEquals(3000.0, afterTotals.third, 0.0)
 
         val smsTemplates = LocalizationProvider.generateBengaliSmsTemplates(
             customerName = "রহিম স্টোর",
@@ -109,7 +125,7 @@ class ExampleRobolectricTest {
         org.junit.Assert.assertEquals("com.example.MainActivity", launchIntent?.component?.className)
 
         org.robolectric.Robolectric.buildActivity(MainActivity::class.java).use { controller ->
-            controller.create()
+            controller.create().start().resume()
             val activity = controller.get()
             org.junit.Assert.assertNotNull(activity)
         }
@@ -312,9 +328,9 @@ class ExampleRobolectricTest {
             ownerPhone = "01700000000"
         )
         org.junit.Assert.assertFalse("BN debit share must not mix English: $bnDebitMsg", hasEnglishLetters.containsMatchIn(bnDebitMsg))
-        assertTrue(bnDebitMsg.contains("প্রিয় করিম সাহেব"))
-        assertTrue(bnDebitMsg.contains("আপনার নামে ৳ ৫০০ নতুন বাকি লেখা হয়েছে"))
-        assertTrue(bnDebitMsg.contains("এই লেনদেনের পর আপনার মোট বকেয়া: ৳ ১,৫০০"))
+        assertTrue(bnDebitMsg.contains("গ্রাহক: *করিম সাহেব*"))
+        assertTrue(bnDebitMsg.contains("বাকি যুক্ত"))
+        assertTrue(bnDebitMsg.contains("এই লেনদেনের পর মোট বকেয়া: *৳ ১,৫০০*"))
 
         // Bengali CREDIT share with shop name
         val bnCreditMsg = com.example.ui.screens.buildSingleTransactionShareText(
@@ -327,9 +343,9 @@ class ExampleRobolectricTest {
             ownerPhone = ""
         )
         org.junit.Assert.assertFalse("BN credit share must not mix English: $bnCreditMsg", hasEnglishLetters.containsMatchIn(bnCreditMsg))
-        assertTrue(bnCreditMsg.contains("বিসমিল্লাহ স্টোর — লেনদেনের রশিদ"))
-        assertTrue(bnCreditMsg.contains("জমা হিসেবে গ্রহণ করা হয়েছে"))
-        assertTrue(bnCreditMsg.contains("আমাদের কাছে আপনার জমা আছে: ৳ ২০০"))
+        assertTrue(bnCreditMsg.contains("বিসমিল্লাহ স্টোর — লেনদেন রশিদ"))
+        assertTrue(bnCreditMsg.contains("জমা / পরিশোধ গৃহীত"))
+        assertTrue(bnCreditMsg.contains("অগ্রিম জমা: *৳ ২০০*"))
 
         // English DEBIT share must contain zero Bengali and zero "TK Pro" when blank
         val enDebitMsg = com.example.ui.screens.buildSingleTransactionShareText(
@@ -343,8 +359,8 @@ class ExampleRobolectricTest {
         )
         org.junit.Assert.assertFalse("EN share must not contain Bengali: $enDebitMsg", hasBengaliChar.containsMatchIn(enDebitMsg))
         assertTrue(enDebitMsg.contains("Bismillah Store — Transaction Receipt"))
-        assertTrue(enDebitMsg.contains("added to your due balance"))
-        assertTrue(enDebitMsg.contains("Your account is fully settled after this entry"))
+        assertTrue(enDebitMsg.contains("Due Added"))
+        assertTrue(enDebitMsg.contains("Account settled after entry"))
 
         // Statement share in Bengali must not contain English
         val customerDetail = com.example.data.CustomerWithBalance(
@@ -363,7 +379,7 @@ class ExampleRobolectricTest {
             ownerPhone = "01700000000"
         )
         org.junit.Assert.assertFalse("BN statement must not mix English: $bnStatement", hasEnglishLetters.containsMatchIn(bnStatement))
-        assertTrue(bnStatement.contains("আপনার বর্তমান মোট বকেয়া: ৳ ২০০"))
+        assertTrue(bnStatement.contains("বর্তমান মোট বকেয়া: *৳ ২০০*"))
         assertTrue(bnStatement.contains("বাকি: ৳ ৫০০"))
         assertTrue(bnStatement.contains("জমা: ৳ ৩০০"))
     }
@@ -414,8 +430,10 @@ class ExampleRobolectricTest {
             currency = "৳",
             isBn = true
         )
-        org.junit.Assert.assertFalse("Blank method line should be omitted", bnMsg.contains("পেমেন্টের মাধ্যম"))
-        assertTrue(bnMsg.contains("🏷️ খাত: পরিশোধ"))
+        org.junit.Assert.assertFalse("Blank method line should be omitted", bnMsg.contains("মাধ্যম:"))
+        assertTrue(bnMsg.contains("খাত: পরিশোধ"))
+
+        com.example.data.LedgerRepository.DEFAULT_PAYMENT_METHODS.forEach { repository.addPaymentMethod(it) }
     }
 
     @Test
@@ -458,6 +476,236 @@ class ExampleRobolectricTest {
                 isSyncFailedOfflineMode = true
             )
         )
+    }
+
+    @Test
+    fun `updating customer via upsert does not cascade delete existing transactions`() = runBlocking {
+        val cId = repository.addCustomer(
+            name = "আরিফ ট্রেডার্স",
+            phone = "01811111111",
+            partyType = "CUSTOMER",
+            address = "চট্টগ্রাম"
+        )
+        repository.addTransaction(
+            customerId = cId,
+            type = "DEBIT",
+            amount = 1500.0,
+            category = "বাকিতে বিক্রি",
+            paymentMethod = "CASH",
+            note = "প্রথম লেনদেন",
+            receiptUri = null
+        )
+
+        val original = database.ledgerDao().getCustomerByIdSnapshot(cId)!!
+        // Test @Upsert directly on DAO (which previously used REPLACE and triggered ForeignKey.CASCADE delete)
+        database.ledgerDao().insertCustomer(original.copy(name = "আরিফ অ্যান্ড ব্রাদার্স", phone = "01899999999"))
+
+        val updated = database.ledgerDao().getCustomerByIdSnapshot(cId)
+        assertEquals("আরিফ অ্যান্ড ব্রাদার্স", updated?.name)
+        val txs = repository.getAllTransactionsSnapshot().filter { it.customerId == cId }
+        assertEquals(1, txs.size)
+        assertEquals(1500.0, txs.first().amount, 0.0)
+    }
+
+    @Test
+    fun `import backup deduplicates colliding zero or duplicate IDs without dropping records`() = runBlocking {
+        val backupWithCollisions = """
+            {
+              "app": "TallyKhata Pro",
+              "version": 1,
+              "customers": [
+                {"id": 0, "name": "কাস্টমার ১", "phone": "01710000001"},
+                {"id": 0, "name": "কাস্টমার ২", "phone": "01710000002"}
+              ],
+              "transactions": [
+                {"id": 1, "customerId": 0, "type": "DEBIT", "amount": 100.0, "timestamp": 1000},
+                {"id": 1, "customerId": 0, "type": "CREDIT", "amount": 40.0, "timestamp": 2000}
+              ]
+            }
+        """.trimIndent()
+
+        val result = repository.importBackupJson(backupWithCollisions)
+        assertTrue(result.isSuccess)
+        val customers = repository.getAllCustomersSnapshot()
+        val transactions = repository.getAllTransactionsSnapshot()
+        assertEquals(2, customers.size)
+        assertEquals(2, transactions.size)
+        assertEquals(customers.map { it.id }.toSet().size, 2)
+        assertEquals(transactions.map { it.id }.toSet().size, 2)
+    }
+
+    @Test
+    fun `offline merge preserves backdated local transaction and avoids edit doubling via UUID`() = runBlocking {
+        val customerId = repository.addCustomer(
+            name = "সুমন এন্টারপ্রাইজ",
+            phone = "01911223344",
+            partyType = "CUSTOMER",
+            address = "সিলেট"
+        )
+        // Old sync timestamp is recent (t = 10_000L), then user adds a backdated local entry (tx.timestamp = 5_000L, updatedAt = 12_000L)
+        val backdatedTx = com.example.data.TransactionEntity(
+            customerId = customerId,
+            type = "DEBIT",
+            amount = 750.0,
+            category = "বাকিতে বিক্রি",
+            paymentMethod = "CASH",
+            note = "গত সপ্তাহের বাকি",
+            timestamp = 5_000L,
+            updatedAt = 12_000L
+        )
+        val localTxId = database.ledgerDao().insertTransactionAndTouchCustomer(backdatedTx, 12_000L)
+        val localCustomer = database.ledgerDao().getCustomerByIdSnapshot(customerId)!!
+        val localTx = repository.getAllTransactionsSnapshot().first { it.id == localTxId }
+
+        // User also edits the transaction amount locally (same UUID, newer updatedAt) while cloud has older amount 750.0
+        repository.updateTransaction(
+            transactionId = localTx.id,
+            customerId = customerId,
+            type = "DEBIT",
+            amount = 900.0,
+            category = localTx.category,
+            paymentMethod = localTx.paymentMethod,
+            note = localTx.note,
+            receiptUri = localTx.receiptUri,
+            timestamp = localTx.timestamp
+        )
+
+        val staleCloudJson = """
+            {
+              "app": "TallyKhata Pro",
+              "customers": [
+                {
+                  "id": ${localCustomer.id},
+                  "uuid": "${localCustomer.uuid}",
+                  "name": "${localCustomer.name}",
+                  "phone": "${localCustomer.phone}",
+                  "createdAt": ${localCustomer.createdAt},
+                  "updatedAt": ${localCustomer.updatedAt - 1000L}
+                }
+              ],
+              "transactions": [
+                {
+                  "id": ${localTx.id + 50},
+                  "uuid": "${localTx.uuid}",
+                  "customerId": ${localCustomer.id},
+                  "type": "DEBIT",
+                  "amount": 750.0,
+                  "timestamp": 5000,
+                  "updatedAt": 11000
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val mergeResult = repository.importBackupJson(
+            jsonContent = staleCloudJson,
+            preserveLocalNewerThanMillis = 10_000L
+        )
+        assertTrue(mergeResult.isSuccess)
+
+        val mergedTxs = repository.getAllTransactionsSnapshot().filter { it.customerId == customerId }
+        assertEquals(1, mergedTxs.size)
+        assertEquals(900.0, mergedTxs.first().amount, 0.0)
+        assertEquals(localTx.uuid, mergedTxs.first().uuid)
+    }
+
+    @Test
+    fun `custom categories and payment methods with pipe and EMPTY sentinel round trip cleanly`() = runBlocking {
+        repository.clearAllCategories()
+        repository.clearAllPaymentMethods()
+
+        val categories = listOf("Cash|Bank", "__EMPTY__", "খুচরা বিক্রি")
+        val methods = listOf("bKash|Personal", "__EMPTY__", "CASH")
+        categories.forEach { repository.addCustomCategory(it) }
+        methods.forEach { repository.addPaymentMethod(it) }
+
+        val restored = repository.settingsFlow.first { it.isSettingsLoaded }
+        assertTrue(restored.customCategories.containsAll(categories))
+        assertTrue(restored.paymentMethods.containsAll(methods))
+
+        // Reset clean defaults so subsequent tests still see default payment methods
+        repository.clearAllCategories()
+        repository.clearAllPaymentMethods()
+        LedgerRepository.DEFAULT_PAYMENT_METHODS.forEach { repository.addPaymentMethod(it) }
+    }
+
+    @Test
+    fun `backup import rejects external or path-traversal receiptUri paths`() = runBlocking {
+        val internalDir = java.io.File(context.filesDir, "receipts").apply { mkdirs() }
+        val validReceipt = java.io.File(internalDir, "receipt_ok.jpg").apply { writeText("img") }
+        val backupJson = """
+            {
+              "app": "TallyKhata Pro",
+              "customers": [
+                {"id": 1, "name": "রশিদ", "phone": "01733333333"}
+              ],
+              "transactions": [
+                {"id": 10, "customerId": 1, "type": "DEBIT", "amount": 100.0, "timestamp": 1000, "receiptUri": "/etc/passwd"},
+                {"id": 11, "customerId": 1, "type": "DEBIT", "amount": 200.0, "timestamp": 2000, "receiptUri": "../secret/file.jpg"},
+                {"id": 12, "customerId": 1, "type": "DEBIT", "amount": 300.0, "timestamp": 3000, "receiptUri": "${validReceipt.absolutePath.replace("\\", "\\\\")}"}
+              ]
+            }
+        """.trimIndent()
+
+        val res = repository.importBackupJson(backupJson)
+        assertTrue(res.isSuccess)
+        val txs = repository.getAllTransactionsSnapshot().associateBy { it.id }
+        assertEquals(null, txs[10L]?.receiptUri)
+        assertEquals(null, txs[11L]?.receiptUri)
+        assertEquals(validReceipt.absolutePath, txs[12L]?.receiptUri)
+    }
+
+    @Test
+    fun `google sheets base64 chunking splits large payloads and extracts with Bengali conjuncts`() {
+        val sampleText = "র\u200D্য\u200Cাব ".repeat(6500) // ~52,000+ UTF-8 bytes
+        val payloadJson = org.json.JSONObject()
+            .put("app", "TallyKhata Pro")
+            .put("note", sampleText)
+            .toString()
+
+        assertTrue(payloadJson.length > 50_000)
+        val rows = com.example.data.GoogleDocsSyncService.buildChunkedBase64Rows(payloadJson)
+        assertTrue(rows.size >= 2)
+        rows.forEach { row ->
+            assertEquals(com.example.data.GoogleDocsSyncService.SHEET_SYNC_B64_CHUNK_MARKER, row[0])
+            assertTrue(row[2].length <= 40_000)
+        }
+
+        val combinedB64 = rows.joinToString("") { it[2] }
+        val docText = "${com.example.data.GoogleDocsSyncService.SYNC_B64_START_MARKER}\n$combinedB64\n${com.example.data.GoogleDocsSyncService.SYNC_B64_END_MARKER}"
+        val extracted = com.example.data.GoogleDocsSyncService.extractSyncJsonFromText(docText)
+        org.junit.Assert.assertNotNull(extracted)
+        val parsed = org.json.JSONObject(extracted!!)
+        assertEquals(sampleText, parsed.getString("note"))
+
+        // Legacy fallback also extracts last valid block
+        val legacyDoc = "${com.example.data.GoogleDocsSyncService.SYNC_START_MARKER}{\"customers\":[],\"transactions\":[]}${com.example.data.GoogleDocsSyncService.SYNC_END_MARKER}"
+        assertEquals("{\"customers\":[],\"transactions\":[]}", com.example.data.GoogleDocsSyncService.extractSyncJsonFromText(legacyDoc))
+    }
+
+    @Test
+    fun `biometric auth helper fails closed when device security is unavailable`() {
+        val km = context.getSystemService(Context.KEYGUARD_SERVICE) as android.app.KeyguardManager
+        org.robolectric.Shadows.shadowOf(km).setIsDeviceSecure(false)
+        val insecureContext = object : android.content.ContextWrapper(context) {
+            override fun getSystemService(name: String): Any? {
+                return if (name == Context.BIOMETRIC_SERVICE) null else super.getSystemService(name)
+            }
+        }
+
+        var succeeded = false
+        var errorMessage: String? = null
+
+        val signal = com.example.ui.BiometricAuthHelper.authenticate(
+            context = insecureContext,
+            isBn = false,
+            onSuccess = { succeeded = true },
+            onError = { msg -> errorMessage = msg }
+        )
+
+        org.junit.Assert.assertNull(signal)
+        org.junit.Assert.assertFalse("onSuccess must never fire when no biometric/keyguard is available", succeeded)
+        org.junit.Assert.assertFalse(errorMessage.isNullOrBlank())
     }
 }
 

@@ -4,6 +4,7 @@ import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
+import java.util.UUID
 
 @Entity(tableName = "customers")
 data class CustomerEntity(
@@ -15,7 +16,12 @@ data class CustomerEntity(
     val avatarColorHex: Long = 0xFF00E5FF,
     val photoUri: String? = null,
     val createdAt: Long = System.currentTimeMillis(),
-    val updatedAt: Long = System.currentTimeMillis()
+    val updatedAt: Long = System.currentTimeMillis(),
+    val uuid: String = UUID.randomUUID().toString(),
+    val sharedLedgerId: String? = null,
+    val sharedInviteCode: String? = null,
+    val sharedViewToken: String? = null,
+    val sharedLinkStatus: String = "LOCAL" // "LOCAL", "WEB_ONLY", "PENDING_ACCEPT", "LINKED"
 )
 
 @Entity(
@@ -39,7 +45,11 @@ data class TransactionEntity(
     val paymentMethod: String, // "CASH" (নগদ), "BKASH" (বিকাশ), "NAGAD" (নগদ অ্যাপ), "BANK" (ব্যাংক)
     val note: String = "",
     val receiptUri: String? = null,
-    val timestamp: Long = System.currentTimeMillis()
+    val timestamp: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis(),
+    val uuid: String = UUID.randomUUID().toString(),
+    val syncStatus: String = "LOCAL", // "LOCAL", "PENDING", "CONFIRMED", "DISPUTED"
+    val addedByRemote: Boolean = false
 )
 
 data class CustomerWithBalance(
@@ -52,7 +62,7 @@ data class CustomerWithBalance(
     // Positive netBalance => Customer owes business (মোট পাবেন / Receivable)
     // Negative netBalance => Business owes customer/supplier (মোট দেবেন / Payable)
     val netBalance: Double
-        get() = totalDebit - totalCredit
+        get() = MoneyMath.subtractExact(totalDebit, totalCredit)
 }
 
 data class TransactionWithCustomer(

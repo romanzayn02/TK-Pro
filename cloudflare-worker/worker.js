@@ -1,9 +1,12 @@
 /**
- * TK Pro — 2-Way Party Sync & Live Read-Only Web Statement Worker (Cloudflare Workers + D1)
+ * TK Pro — 2-Way Party Sync, Live Read-Only Statement & Cross-Platform Web PWA (Cloudflare Workers + D1)
  */
+
+import { WEB_HTML, WEB_CSS, WEB_JS, WEB_MANIFEST, WEB_SW, WEB_ICON_SVG } from "./web_ui.js";
 
 const MAX_BODY_BYTES = 256 * 1024;
 const SESSION_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+const WEB_CODE_TTL_MS = 5 * 60 * 1000;
 const BENGALI_DIGITS = ["০", "১", "২", "৩", "৪", "৫", "৬", "৭", "৮", "৯"];
 const INVITE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
@@ -14,10 +17,79 @@ function jsonResponse(data, status = 200) {
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "no-store",
       "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+      "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
       "Access-Control-Allow-Headers": "Content-Type, Authorization"
     }
   });
+}
+
+function safeDecodeParam(raw) {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
+function normalizePartyType(raw) {
+  return String(raw || "").trim().toUpperCase() === "SUPPLIER" ? "SUPPLIER" : "CUSTOMER";
+}
+
+async function sha256Hex(input) {
+  const bytes = new TextEncoder().encode(String(input));
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function serializeUserPublic(u) {
+  return {
+    id: u.id,
+    email: u.email,
+    displayName: u.display_name,
+    phone: u.phone_normalized,
+    businessName: u.business_name,
+    currencySymbol: u.currency_symbol
+  };
+}
+
+async function upsertGoogleUserAndSession(env, gUser, body) {
+  const now = Date.now();
+  const email = String(gUser.email).trim().toLowerCase();
+  const googleName = String(gUser.name || email.split("@")[0] || "User").trim().slice(0, 80);
+  const phone = normalizePhone(body.phone);
+  const businessName = String(body.businessName || "").trim().slice(0, 80);
+  const currencySymbol = String(body.currencySymbol || "৳").trim().slice(0, 8) || "৳";
+
+  const existing = await env.DB.prepare("SELECT * FROM users WHERE email = ?").bind(email).first();
+  let userId = existing?.id;
+  if (!existing) {
+    userId = `usr_${randomBase64Url(12)}`;
+    await env.DB.prepare(
+      `INSERT INTO users (id, email, display_name, phone_normalized, business_name, currency_symbol, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ).bind(userId, email, googleName, phone, businessName, currencySymbol, now, now).run();
+  } else {
+    const nextPhone = phone || existing.phone_normalized || "";
+    const nextBiz = businessName || existing.business_name || "";
+    const nextCurr = body.currencySymbol ? currencySymbol : (existing.currency_symbol || "৳");
+    const nextName = existing.display_name || googleName;
+    await env.DB.prepare(
+      `UPDATE users SET display_name = ?, phone_normalized = ?, business_name = ?, currency_symbol = ?, updated_at = ?
+       WHERE id = ?`
+    ).bind(nextName, nextPhone, nextBiz, nextCurr, now, userId).run();
+  }
+
+  const savedUser = await env.DB.prepare("SELECT * FROM users WHERE id = ?").bind(userId).first();
+  const sessionToken = await signSessionToken(
+    { uid: userId, email, exp: now + SESSION_TTL_MS },
+    env.SESSION_SECRET
+  );
+  console.log(JSON.stringify({ event: "auth_google", userId, hasPhone: Boolean(savedUser.phone_normalized) }));
+  return {
+    ok: true,
+    sessionToken,
+    user: serializeUserPublic(savedUser)
+  };
 }
 
 function errorResponse(message, status = 400, code = "BAD_REQUEST") {
@@ -40,10 +112,113 @@ function normalizePhone(raw) {
   if (ascii.startsWith("01") && ascii.length === 11) {
     return "880" + ascii.slice(1);
   }
+  if (ascii.length === 10 && ascii[0] === "1" && ascii[1] >= "3" && ascii[1] <= "9") {
+    return "880" + ascii;
+  }
   if (ascii.startsWith("8801") && ascii.length === 13) {
     return ascii;
   }
   return ascii;
+}
+
+async function findExistingLedgerForPair(env, user, partyPhone, partyUserId) {
+  const safePhone = partyPhone && partyPhone.length >= 7 ? partyPhone : "";
+  if (!partyUserId && !safePhone) return null;
+
+  if (partyUserId) {
+    const byUser = await env.DB.prepare(
+      `SELECT * FROM shared_ledgers
+       WHERE (owner_user_id = ? AND (party_user_id = ? OR (? != '' AND party_phone_normalized = ?)))
+          OR (owner_user_id = ? AND (party_user_id = ? OR (? != '' AND party_phone_normalized = ?)))
+       ORDER BY CASE status WHEN 'LINKED' THEN 0 WHEN 'PENDING_ACCEPT' THEN 1 ELSE 2 END, updated_at DESC
+       LIMIT 1`
+    ).bind(
+      user.id, partyUserId, safePhone, safePhone,
+      partyUserId, user.id, user.phone_normalized || "", user.phone_normalized || ""
+    ).first();
+    if (byUser) return byUser;
+  }
+
+  if (safePhone) {
+    const byPhone = await env.DB.prepare(
+      `SELECT * FROM shared_ledgers
+       WHERE (owner_user_id = ? AND party_phone_normalized = ?)
+          OR (party_user_id = ? AND owner_phone = ?)
+       ORDER BY CASE status WHEN 'LINKED' THEN 0 WHEN 'PENDING_ACCEPT' THEN 1 ELSE 2 END, updated_at DESC
+       LIMIT 1`
+    ).bind(user.id, safePhone, user.id, safePhone).first();
+    if (byPhone) return byPhone;
+  }
+
+  return null;
+}
+
+async function mergeDuplicateOwnedLedgersIntoLinked(env, user, linkedLedger) {
+  if (!linkedLedger || linkedLedger.owner_user_id === user.id) return linkedLedger;
+  const ownerPhone = linkedLedger.owner_phone || "";
+  const dupsRes = await env.DB.prepare(
+    `SELECT * FROM shared_ledgers
+     WHERE owner_user_id = ?
+       AND id != ?
+       AND status IN ('WEB_ONLY', 'PENDING_ACCEPT')
+       AND (
+         (party_user_id IS NOT NULL AND party_user_id = ?)
+         OR (? != '' AND party_phone_normalized = ?)
+       )`
+  ).bind(user.id, linkedLedger.id, linkedLedger.owner_user_id, ownerPhone, ownerPhone).all();
+  const dups = dupsRes.results || [];
+  if (dups.length === 0) return linkedLedger;
+
+  const now = Date.now();
+  let updatedPartyCustUuid = linkedLedger.party_customer_uuid || "";
+
+  for (const dup of dups) {
+    const txsRes = await env.DB.prepare(
+      "SELECT * FROM shared_transactions WHERE ledger_id = ? AND is_deleted = 0"
+    ).bind(dup.id).all();
+    const dupTxs = txsRes.results || [];
+    const stmts = [];
+    for (const tx of dupTxs) {
+      stmts.push(
+        env.DB.prepare(
+          `INSERT INTO shared_transactions (
+             id, ledger_id, owner_perspective_type, amount_paise, category, payment_method,
+             note, tx_timestamp, created_by_user_id, confirmation_status, confirmed_by_user_id,
+             confirmed_at, is_deleted, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', NULL, NULL, 0, ?)
+           ON CONFLICT(id) DO NOTHING`
+        ).bind(
+          tx.id,
+          linkedLedger.id,
+          flipPerspective(tx.owner_perspective_type),
+          tx.amount_paise,
+          tx.category || "",
+          tx.payment_method || "",
+          tx.note || "",
+          tx.tx_timestamp,
+          tx.created_by_user_id,
+          now
+        )
+      );
+    }
+    if (stmts.length > 0) await env.DB.batch(stmts);
+    if (!updatedPartyCustUuid && dup.owner_customer_uuid) {
+      updatedPartyCustUuid = dup.owner_customer_uuid;
+    }
+    await env.DB.prepare("DELETE FROM shared_ledgers WHERE id = ? AND owner_user_id = ?")
+      .bind(dup.id, user.id).run();
+  }
+
+  if (updatedPartyCustUuid && !linkedLedger.party_customer_uuid) {
+    await env.DB.prepare(
+      "UPDATE shared_ledgers SET party_customer_uuid = ?, updated_at = ? WHERE id = ?"
+    ).bind(updatedPartyCustUuid, now, linkedLedger.id).run();
+  } else {
+    await env.DB.prepare(
+      "UPDATE shared_ledgers SET updated_at = ? WHERE id = ?"
+    ).bind(now, linkedLedger.id).run();
+  }
+  return await env.DB.prepare("SELECT * FROM shared_ledgers WHERE id = ?").bind(linkedLedger.id).first();
 }
 
 function flipPerspective(type) {
@@ -214,7 +389,7 @@ function toBnDigits(str) {
 
 function formatDateReadable(ts) {
   try {
-    return new Date(Number(ts)).toISOString().slice(0, 10);
+    return new Date(Number(ts) + 6 * 3600 * 1000).toISOString().slice(0, 10);
   } catch {
     return "";
   }
@@ -374,6 +549,8 @@ function serializeLedgerForUser(ledger, userId) {
     ownerPhone: ledger.owner_phone,
     partyName: ledger.party_name,
     partyPhone: ledger.party_phone_normalized,
+    partyType: ledger.party_type || "CUSTOMER",
+    partyAddress: ledger.party_address || "",
     partyUserId: ledger.party_user_id,
     ownerCustomerUuid: ledger.owner_customer_uuid,
     partyCustomerUuid: ledger.party_customer_uuid,
@@ -414,13 +591,61 @@ export default {
     }
 
     try {
+      if (method === "GET" && (path === "/" || path === "/index.html")) {
+        return new Response(WEB_HTML, {
+          status: 200,
+          headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache" }
+        });
+      }
+      if (method === "GET" && path === "/styles.css") {
+        return new Response(WEB_CSS, {
+          status: 200,
+          headers: { "Content-Type": "text/css; charset=utf-8", "Cache-Control": "public, max-age=300" }
+        });
+      }
+      if (method === "GET" && path === "/app.js") {
+        return new Response(WEB_JS, {
+          status: 200,
+          headers: { "Content-Type": "application/javascript; charset=utf-8", "Cache-Control": "no-cache" }
+        });
+      }
+      if (method === "GET" && path === "/manifest.webmanifest") {
+        return new Response(WEB_MANIFEST, {
+          status: 200,
+          headers: { "Content-Type": "application/manifest+json; charset=utf-8", "Cache-Control": "public, max-age=300" }
+        });
+      }
+      if (method === "GET" && path === "/sw.js") {
+        return new Response(WEB_SW, {
+          status: 200,
+          headers: { "Content-Type": "application/javascript; charset=utf-8", "Cache-Control": "no-cache" }
+        });
+      }
+      if (method === "GET" && path === "/icon.svg") {
+        return new Response(WEB_ICON_SVG, {
+          status: 200,
+          headers: { "Content-Type": "image/svg+xml", "Cache-Control": "public, max-age=86400" }
+        });
+      }
+
       if (method === "GET" && path === "/health") {
         return jsonResponse({ ok: true, service: "tkpro-sync", time: Date.now() });
       }
 
+      if (method === "GET" && path === "/api/config") {
+        return jsonResponse({
+          ok: true,
+          googleWebClientId: String(env.GOOGLE_WEB_CLIENT_ID || "").trim()
+        });
+      }
+
       // Public read-only statement
       if (method === "GET" && path.startsWith("/s/")) {
-        const token = decodeURIComponent(path.slice(3)).trim();
+        const tokenRaw = safeDecodeParam(path.slice(3));
+        if (tokenRaw === null) {
+          return new Response("Invalid statement link", { status: 400 });
+        }
+        const token = tokenRaw.trim();
         if (!token || token.length < 8) {
           return new Response("Statement not found", { status: 404 });
         }
@@ -434,7 +659,7 @@ export default {
           });
         }
         const txsRes = await env.DB.prepare(
-          "SELECT * FROM shared_transactions WHERE ledger_id = ? AND is_deleted = 0 ORDER BY tx_timestamp DESC, updated_at DESC"
+          "SELECT * FROM shared_transactions WHERE ledger_id = ? AND is_deleted = 0 ORDER BY tx_timestamp DESC, updated_at DESC LIMIT 1000"
         ).bind(ledger.id).all();
         const html = renderPublicStatementHtml(ledger, txsRes.results || []);
         return new Response(html, {
@@ -465,54 +690,257 @@ export default {
           return errorResponse("Verified Google email is required", 401, "EMAIL_NOT_VERIFIED");
         }
 
-        const now = Date.now();
-        const email = String(gUser.email).trim().toLowerCase();
-        const googleName = String(gUser.name || email.split("@")[0] || "User").trim().slice(0, 80);
-        const phone = normalizePhone(body.phone);
-        const businessName = String(body.businessName || "").trim().slice(0, 80);
-        const currencySymbol = String(body.currencySymbol || "৳").trim().slice(0, 8) || "৳";
+        return jsonResponse(await upsertGoogleUserAndSession(env, gUser, body));
+      }
 
-        const existing = await env.DB.prepare("SELECT * FROM users WHERE email = ?").bind(email).first();
-        let userId = existing?.id;
-        if (!existing) {
-          userId = `usr_${randomBase64Url(12)}`;
-          await env.DB.prepare(
-            `INSERT INTO users (id, email, display_name, phone_normalized, business_name, currency_symbol, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-          ).bind(userId, email, googleName, phone, businessName, currencySymbol, now, now).run();
-        } else {
-          const nextPhone = phone || existing.phone_normalized || "";
-          const nextBiz = businessName || existing.business_name || "";
-          const nextCurr = body.currencySymbol ? currencySymbol : (existing.currency_symbol || "৳");
-          const nextName = existing.display_name || googleName;
-          await env.DB.prepare(
-            `UPDATE users SET display_name = ?, phone_normalized = ?, business_name = ?, currency_symbol = ?, updated_at = ?
-             WHERE id = ?`
-          ).bind(nextName, nextPhone, nextBiz, nextCurr, now, userId).run();
+      // Google Identity Services ID token (optional Web login when GOOGLE_WEB_CLIENT_ID is configured)
+      if (method === "POST" && path === "/api/auth/google-id") {
+        const expectedAud = String(env.GOOGLE_WEB_CLIENT_ID || "").trim();
+        if (!expectedAud) {
+          return errorResponse("Google Web Sign-In is not configured on this server; use Android Web Login Code", 400);
         }
+        const body = await readBoundedJson(request);
+        const idToken = String(body.idToken || "").trim();
+        if (!idToken) return errorResponse("Missing idToken", 400);
+        const tokenInfoUrl = `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`;
+        const infoResp = await fetch(tokenInfoUrl);
+        if (!infoResp.ok) {
+          return errorResponse("Google ID token verification failed", 401);
+        }
+        const info = await infoResp.json();
+        if (info.aud !== expectedAud || String(info.email_verified) !== "true" || !info.email) {
+          return errorResponse("Invalid Google ID token", 401);
+        }
+        return jsonResponse(await upsertGoogleUserAndSession(env, info, body));
+      }
 
-        const savedUser = await env.DB.prepare("SELECT * FROM users WHERE id = ?").bind(userId).first();
+      // Redeem 6-char Web Login Code issued from the signed-in Android app
+      if (method === "POST" && path === "/api/auth/web-login") {
+        const body = await readBoundedJson(request);
+        const rawCode = String(body.code || "").trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
+        if (rawCode.length < 4) {
+          return errorResponse("Valid 6-character code is required");
+        }
+        const now = Date.now();
+        const codeHash = await sha256Hex(rawCode);
+        const row = await env.DB.prepare(
+          "SELECT * FROM web_login_codes WHERE code_hash = ? AND used = 0 AND expires_at > ? LIMIT 1"
+        ).bind(codeHash, now).first();
+        if (!row) {
+          return errorResponse("Code is invalid or expired. Generate a fresh code from TK Pro Settings.", 401, "INVALID_CODE");
+        }
+        const markRes = await env.DB.prepare(
+          "UPDATE web_login_codes SET used = 1 WHERE code_hash = ? AND used = 0 AND expires_at > ?"
+        ).bind(codeHash, now).run();
+        if (!markRes?.meta?.changes) {
+          return errorResponse("Code has already been used", 401, "CODE_USED");
+        }
+        const userRow = await env.DB.prepare("SELECT * FROM users WHERE id = ?").bind(row.user_id).first();
+        if (!userRow) {
+          return errorResponse("Account not found", 404);
+        }
         const sessionToken = await signSessionToken(
-          { uid: userId, email, exp: now + SESSION_TTL_MS },
+          { uid: userRow.id, email: userRow.email, exp: now + SESSION_TTL_MS },
           env.SESSION_SECRET
         );
-        console.log(JSON.stringify({ event: "auth_google", userId, hasPhone: Boolean(savedUser.phone_normalized) }));
+        console.log(JSON.stringify({ event: "auth_web_code_redeem", userId: userRow.id }));
         return jsonResponse({
           ok: true,
           sessionToken,
-          user: {
-            id: savedUser.id,
-            email: savedUser.email,
-            displayName: savedUser.display_name,
-            phone: savedUser.phone_normalized,
-            businessName: savedUser.business_name,
-            currencySymbol: savedUser.currency_symbol
-          }
+          user: serializeUserPublic(userRow)
         });
       }
 
       // Authenticated routes
       const user = await requireAuthUser(request, env);
+
+      if (method === "POST" && path === "/api/auth/web-code") {
+        const now = Date.now();
+        await env.DB.prepare("DELETE FROM web_login_codes WHERE expires_at <= ? OR used = 1")
+          .bind(now - 60_000).run();
+        const expiresAt = now + WEB_CODE_TTL_MS;
+        let code = "";
+        for (let attempt = 0; attempt < 3; attempt++) {
+          code = randomInviteCode();
+          const codeHash = await sha256Hex(code);
+          try {
+            await env.DB.prepare(
+              "INSERT INTO web_login_codes (code_hash, user_id, expires_at, used, created_at) VALUES (?, ?, ?, 0, ?)"
+            ).bind(codeHash, user.id, expiresAt, now).run();
+            return jsonResponse({ ok: true, code, expiresAt });
+          } catch (err) {
+            if (attempt === 2 || !String(err).includes("UNIQUE")) throw err;
+          }
+        }
+      }
+
+      if (method === "POST" && path === "/api/ledgers/create") {
+        const body = await readBoundedJson(request);
+        const partyName = String(body.partyName || "").trim().slice(0, 80);
+        const partyPhone = normalizePhone(body.partyPhone);
+        const partyType = normalizePartyType(body.partyType);
+        const partyAddress = String(body.partyAddress || "").trim().slice(0, 200);
+        const sendLinkRequest = Boolean(body.sendLinkRequest);
+        if (!partyName) return errorResponse("partyName is required");
+        const now = Date.now();
+        const customerUuid = String(body.customerUuid || "").trim() || `cust_${randomBase64Url(12)}`;
+
+        let partyUser = null;
+        if (partyPhone.length >= 7) {
+          partyUser = await env.DB.prepare(
+            "SELECT id, display_name, business_name FROM users WHERE phone_normalized = ? AND id != ? LIMIT 1"
+          ).bind(partyPhone, user.id).first();
+        }
+
+        const existingLedger = await findExistingLedgerForPair(env, user, partyPhone, partyUser?.id || null);
+        if (existingLedger) {
+          if (existingLedger.owner_user_id !== user.id && existingLedger.status === "PENDING_ACCEPT") {
+            await env.DB.prepare(
+              `UPDATE shared_ledgers
+               SET party_user_id = ?, party_customer_uuid = COALESCE(NULLIF(?, ''), party_customer_uuid),
+                   status = 'LINKED', updated_at = ?
+               WHERE id = ?`
+            ).bind(user.id, customerUuid, now, existingLedger.id).run();
+            let linked = await env.DB.prepare("SELECT * FROM shared_ledgers WHERE id = ?").bind(existingLedger.id).first();
+            linked = await mergeDuplicateOwnedLedgersIntoLinked(env, user, linked);
+            return jsonResponse({
+              ok: true,
+              ledger: serializeLedgerForUser(linked, user.id),
+              alreadyExists: true,
+              autoLinked: true,
+              partyRegistered: Boolean(partyUser)
+            });
+          }
+          if (sendLinkRequest && existingLedger.owner_user_id === user.id && existingLedger.status === "WEB_ONLY" && partyPhone.length >= 7) {
+            await env.DB.prepare(
+              `UPDATE shared_ledgers
+               SET party_user_id = COALESCE(party_user_id, ?), status = 'PENDING_ACCEPT', updated_at = ?
+               WHERE id = ?`
+            ).bind(partyUser ? partyUser.id : null, now, existingLedger.id).run();
+            const updated = await env.DB.prepare("SELECT * FROM shared_ledgers WHERE id = ?").bind(existingLedger.id).first();
+            return jsonResponse({
+              ok: true,
+              ledger: serializeLedgerForUser(updated, user.id),
+              alreadyExists: true,
+              partyRegistered: Boolean(partyUser)
+            });
+          }
+          return jsonResponse({
+            ok: true,
+            ledger: serializeLedgerForUser(existingLedger, user.id),
+            alreadyExists: true,
+            partyRegistered: Boolean(partyUser)
+          });
+        }
+
+        const ledgerId = `ldg_${randomBase64Url(12)}`;
+        const viewToken = randomBase64Url(16);
+        const ownerDisplayName = String(user.business_name || user.display_name || "Shop").trim().slice(0, 80);
+        const currencySymbol = String(user.currency_symbol || "৳").trim() || "৳";
+        const initialStatus = sendLinkRequest && partyPhone.length >= 7 ? "PENDING_ACCEPT" : "WEB_ONLY";
+        const initialPartyUserId = sendLinkRequest && partyUser ? partyUser.id : null;
+
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const inviteCode = randomInviteCode();
+          try {
+            await env.DB.prepare(
+              `INSERT INTO shared_ledgers (
+                id, owner_user_id, owner_customer_uuid, owner_display_name, owner_phone,
+                party_name, party_phone_normalized, party_type, party_address, party_user_id,
+                status, invite_code, view_token, currency_symbol, created_at, updated_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            ).bind(
+              ledgerId, user.id, customerUuid, ownerDisplayName, user.phone_normalized || "",
+              partyName, partyPhone, partyType, partyAddress, initialPartyUserId, initialStatus,
+              inviteCode, viewToken, currencySymbol, now, now
+            ).run();
+            break;
+          } catch (err) {
+            if (attempt === 2 || !String(err).includes("UNIQUE")) throw err;
+          }
+        }
+
+        const openDebit = Number(body.openingDebit || 0);
+        const openCredit = Number(body.openingCredit || 0);
+        const stmts = [];
+        if (Number.isFinite(openDebit) && openDebit > 0 && openDebit <= 1e12) {
+          stmts.push(
+            env.DB.prepare(
+              `INSERT INTO shared_transactions (
+                id, ledger_id, owner_perspective_type, amount_paise, category, payment_method,
+                note, tx_timestamp, created_by_user_id, confirmation_status, confirmed_by_user_id,
+                confirmed_at, is_deleted, updated_at
+              ) VALUES (?, ?, 'DEBIT', ?, 'Opening Balance', 'CASH', '', ?, ?, 'CONFIRMED', ?, ?, 0, ?)`
+            ).bind(`tx_${randomBase64Url(12)}`, ledgerId, Math.round(openDebit * 100), now, user.id, user.id, now, now)
+          );
+        }
+        if (Number.isFinite(openCredit) && openCredit > 0 && openCredit <= 1e12) {
+          stmts.push(
+            env.DB.prepare(
+              `INSERT INTO shared_transactions (
+                id, ledger_id, owner_perspective_type, amount_paise, category, payment_method,
+                note, tx_timestamp, created_by_user_id, confirmation_status, confirmed_by_user_id,
+                confirmed_at, is_deleted, updated_at
+              ) VALUES (?, ?, 'CREDIT', ?, 'Opening Balance', 'CASH', '', ?, ?, 'CONFIRMED', ?, ?, 0, ?)`
+            ).bind(`tx_${randomBase64Url(12)}`, ledgerId, Math.round(openCredit * 100), now + 1, user.id, user.id, now, now)
+          );
+        }
+        if (stmts.length > 0) await env.DB.batch(stmts);
+
+        const created = await env.DB.prepare("SELECT * FROM shared_ledgers WHERE id = ?").bind(ledgerId).first();
+        return jsonResponse({
+          ok: true,
+          ledger: serializeLedgerForUser(created, user.id),
+          partyRegistered: Boolean(partyUser)
+        });
+      }
+
+      const ledgerMatch = path.match(/^\/api\/ledgers\/([^/]+)$/);
+      if (ledgerMatch) {
+        const ledgerId = safeDecodeParam(ledgerMatch[1]);
+        if (ledgerId === null) {
+          return errorResponse("Invalid ledger ID", 400);
+        }
+        if (method === "PATCH") {
+          const existing = await env.DB.prepare(
+            "SELECT * FROM shared_ledgers WHERE id = ? AND owner_user_id = ?"
+          ).bind(ledgerId, user.id).first();
+          if (!existing) {
+            return errorResponse("Ledger not found or not owned by you", 404);
+          }
+          const body = await readBoundedJson(request);
+          const nextName = body.partyName !== undefined
+            ? String(body.partyName || "").trim().slice(0, 80)
+            : existing.party_name;
+          if (!nextName) return errorResponse("partyName is required");
+          const nextPhone = body.partyPhone !== undefined
+            ? normalizePhone(body.partyPhone)
+            : existing.party_phone_normalized;
+          const nextType = body.partyType !== undefined
+            ? normalizePartyType(body.partyType)
+            : (existing.party_type || "CUSTOMER");
+          const nextAddr = body.partyAddress !== undefined
+            ? String(body.partyAddress || "").trim().slice(0, 200)
+            : (existing.party_address || "");
+          const now = Date.now();
+          await env.DB.prepare(
+            `UPDATE shared_ledgers
+             SET party_name = ?, party_phone_normalized = ?, party_type = ?, party_address = ?, updated_at = ?
+             WHERE id = ? AND owner_user_id = ?`
+          ).bind(nextName, nextPhone, nextType, nextAddr, now, ledgerId, user.id).run();
+          const updated = await env.DB.prepare("SELECT * FROM shared_ledgers WHERE id = ?").bind(ledgerId).first();
+          return jsonResponse({ ok: true, ledger: serializeLedgerForUser(updated, user.id) });
+        }
+        if (method === "DELETE") {
+          const delRes = await env.DB.prepare(
+            "DELETE FROM shared_ledgers WHERE id = ? AND owner_user_id = ?"
+          ).bind(ledgerId, user.id).run();
+          if (!delRes?.meta?.changes) {
+            return errorResponse("Ledger not found or not owned by you", 404);
+          }
+          return jsonResponse({ ok: true });
+        }
+      }
 
       if (method === "POST" && path === "/api/profile") {
         const body = await readBoundedJson(request);
@@ -531,6 +959,11 @@ export default {
           `UPDATE users SET phone_normalized = ?, display_name = ?, business_name = ?, currency_symbol = ?, updated_at = ?
            WHERE id = ?`
         ).bind(phone, displayName, businessName, currencySymbol, now, user.id).run();
+        const nextOwnerName = String(businessName || displayName || "Shop").trim().slice(0, 80);
+        await env.DB.prepare(
+          `UPDATE shared_ledgers SET owner_display_name = ?, owner_phone = ?, updated_at = ?
+           WHERE owner_user_id = ?`
+        ).bind(nextOwnerName, phone || "", now, user.id).run();
         return jsonResponse({
           ok: true,
           user: { id: user.id, email: user.email, displayName, phone, businessName, currencySymbol }
@@ -543,17 +976,24 @@ export default {
         if (phone.length < 7) {
           return jsonResponse({ ok: true, exists: false });
         }
+        if (user.phone_normalized && phone === user.phone_normalized) {
+          return jsonResponse({ ok: true, exists: false, isSelf: true });
+        }
         const match = await env.DB.prepare(
-          "SELECT display_name, business_name FROM users WHERE phone_normalized = ? AND id != ? LIMIT 1"
+          "SELECT id, display_name, business_name, phone_normalized FROM users WHERE phone_normalized = ? AND id != ? LIMIT 1"
         ).bind(phone, user.id).first();
         if (!match) {
           return jsonResponse({ ok: true, exists: false });
         }
+        const existing = await findExistingLedgerForPair(env, user, phone, match.id);
         return jsonResponse({
           ok: true,
           exists: true,
           displayName: match.display_name,
-          businessName: match.business_name
+          businessName: match.business_name,
+          phone: match.phone_normalized,
+          alreadyLinkedLedgerId: existing?.id || null,
+          alreadyLinkedStatus: existing?.status || null
         });
       }
 
@@ -562,6 +1002,8 @@ export default {
         const customerUuid = String(body.customerUuid || "").trim();
         const partyName = String(body.partyName || "").trim().slice(0, 80);
         const partyPhone = normalizePhone(body.partyPhone);
+        const partyType = normalizePartyType(body.partyType);
+        const partyAddress = String(body.partyAddress || "").trim().slice(0, 200);
         const currencySymbol = String(body.currencySymbol || user.currency_symbol || "৳").trim().slice(0, 8) || "৳";
         const sendLinkRequest = Boolean(body.sendLinkRequest);
         if (!customerUuid || !partyName) {
@@ -580,42 +1022,66 @@ export default {
           ).bind(partyPhone, user.id).first();
         }
 
+        if (!ledger && (partyUser || partyPhone.length >= 7)) {
+          ledger = await findExistingLedgerForPair(env, user, partyPhone, partyUser?.id || null);
+        }
+
         const ownerDisplayName = String(user.business_name || user.display_name || "Shop").trim().slice(0, 80);
 
         if (!ledger) {
           const ledgerId = `ldg_${randomBase64Url(12)}`;
-          const inviteCode = randomInviteCode();
           const viewToken = randomBase64Url(16);
-          const nextStatus = sendLinkRequest && partyUser ? "PENDING_ACCEPT" : "WEB_ONLY";
+          const nextStatus = sendLinkRequest && partyPhone.length >= 7 ? "PENDING_ACCEPT" : "WEB_ONLY";
           const nextPartyUserId = sendLinkRequest && partyUser ? partyUser.id : null;
-          await env.DB.prepare(
-            `INSERT INTO shared_ledgers (
-              id, owner_user_id, owner_customer_uuid, owner_display_name, owner_phone,
-              party_name, party_phone_normalized, party_user_id, status, invite_code, view_token,
-              currency_symbol, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-          ).bind(
-            ledgerId, user.id, customerUuid, ownerDisplayName, user.phone_normalized || "",
-            partyName, partyPhone, nextPartyUserId, nextStatus, inviteCode, viewToken,
-            currencySymbol, now, now
-          ).run();
+          for (let attempt = 0; attempt < 3; attempt++) {
+            const inviteCode = randomInviteCode();
+            try {
+              await env.DB.prepare(
+                `INSERT INTO shared_ledgers (
+                  id, owner_user_id, owner_customer_uuid, owner_display_name, owner_phone,
+                  party_name, party_phone_normalized, party_type, party_address, party_user_id,
+                  status, invite_code, view_token, currency_symbol, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+              ).bind(
+                ledgerId, user.id, customerUuid, ownerDisplayName, user.phone_normalized || "",
+                partyName, partyPhone, partyType, partyAddress, nextPartyUserId, nextStatus,
+                inviteCode, viewToken, currencySymbol, now, now
+              ).run();
+              break;
+            } catch (err) {
+              if (attempt === 2 || !String(err).includes("UNIQUE")) throw err;
+            }
+          }
           ledger = await env.DB.prepare("SELECT * FROM shared_ledgers WHERE id = ?").bind(ledgerId).first();
+        } else if (ledger.owner_user_id !== user.id) {
+          // Existing ledger is owned by the other party: link without overwriting owner's display/party metadata.
+          await env.DB.prepare(
+            `UPDATE shared_ledgers
+             SET party_user_id = ?,
+                 party_customer_uuid = COALESCE(NULLIF(?, ''), party_customer_uuid),
+                 status = CASE WHEN status = 'PENDING_ACCEPT' THEN 'LINKED' ELSE status END,
+                 updated_at = ?
+             WHERE id = ?`
+          ).bind(user.id, customerUuid, now, ledger.id).run();
+          ledger = await env.DB.prepare("SELECT * FROM shared_ledgers WHERE id = ?").bind(ledger.id).first();
         } else {
           let nextStatus = ledger.status;
           let nextPartyUserId = ledger.party_user_id;
-          if (sendLinkRequest && partyUser && ledger.status === "WEB_ONLY") {
+          if (sendLinkRequest && partyPhone.length >= 7 && ledger.status === "WEB_ONLY") {
             nextStatus = "PENDING_ACCEPT";
-            nextPartyUserId = partyUser.id;
+            nextPartyUserId = partyUser ? partyUser.id : ledger.party_user_id;
           }
+          const resolvedPartyType = body.partyType !== undefined ? partyType : (ledger.party_type || "CUSTOMER");
+          const resolvedAddress = body.partyAddress !== undefined ? partyAddress : (ledger.party_address || "");
           await env.DB.prepare(
             `UPDATE shared_ledgers
              SET owner_display_name = ?, owner_phone = ?, party_name = ?, party_phone_normalized = ?,
-                 party_user_id = ?, status = ?, currency_symbol = ?, updated_at = ?
+                 party_type = ?, party_address = ?, party_user_id = ?, status = ?, currency_symbol = ?, updated_at = ?
              WHERE id = ?`
           ).bind(
             ownerDisplayName, user.phone_normalized || "", partyName,
-            partyPhone || ledger.party_phone_normalized, nextPartyUserId, nextStatus,
-            currencySymbol, now, ledger.id
+            partyPhone || ledger.party_phone_normalized, resolvedPartyType, resolvedAddress,
+            nextPartyUserId, nextStatus, currencySymbol, now, ledger.id
           ).run();
           ledger = await env.DB.prepare("SELECT * FROM shared_ledgers WHERE id = ?").bind(ledger.id).first();
         }
@@ -694,7 +1160,8 @@ export default {
            WHERE id = ?`
         ).bind(user.id, partyCustomerUuid, now, ledger.id).run();
 
-        const updatedLedger = await env.DB.prepare("SELECT * FROM shared_ledgers WHERE id = ?").bind(ledger.id).first();
+        let updatedLedger = await env.DB.prepare("SELECT * FROM shared_ledgers WHERE id = ?").bind(ledger.id).first();
+        updatedLedger = await mergeDuplicateOwnedLedgersIntoLinked(env, user, updatedLedger);
         const txs = await env.DB.prepare("SELECT * FROM shared_transactions WHERE ledger_id = ? ORDER BY tx_timestamp DESC")
           .bind(ledger.id).all();
         return jsonResponse({
@@ -719,7 +1186,8 @@ export default {
 
       const respondMatch = path.match(/^\/api\/ledgers\/([^/]+)\/respond$/);
       if (method === "POST" && respondMatch) {
-        const ledgerId = decodeURIComponent(respondMatch[1]);
+        const ledgerId = safeDecodeParam(respondMatch[1]);
+        if (ledgerId === null) return errorResponse("Invalid ledger ID", 400);
         const body = await readBoundedJson(request);
         const action = String(body.action || "").trim().toUpperCase();
         const ledger = await env.DB.prepare("SELECT * FROM shared_ledgers WHERE id = ?").bind(ledgerId).first();
@@ -744,7 +1212,10 @@ export default {
         } else {
           return errorResponse("action must be ACCEPT or REJECT");
         }
-        const updatedLedger = await env.DB.prepare("SELECT * FROM shared_ledgers WHERE id = ?").bind(ledgerId).first();
+        let updatedLedger = await env.DB.prepare("SELECT * FROM shared_ledgers WHERE id = ?").bind(ledgerId).first();
+        if (action === "ACCEPT") {
+          updatedLedger = await mergeDuplicateOwnedLedgersIntoLinked(env, user, updatedLedger);
+        }
         const txs = action === "ACCEPT"
           ? (await env.DB.prepare("SELECT * FROM shared_transactions WHERE ledger_id = ? ORDER BY tx_timestamp DESC").bind(ledgerId).all()).results || []
           : [];
@@ -757,7 +1228,8 @@ export default {
 
       const pushMatch = path.match(/^\/api\/ledgers\/([^/]+)\/transactions\/push$/);
       if (method === "POST" && pushMatch) {
-        const ledgerId = decodeURIComponent(pushMatch[1]);
+        const ledgerId = safeDecodeParam(pushMatch[1]);
+        if (ledgerId === null) return errorResponse("Invalid ledger ID", 400);
         const ledger = await env.DB.prepare("SELECT * FROM shared_ledgers WHERE id = ?").bind(ledgerId).first();
         if (!ledger) return errorResponse("Ledger not found", 404);
         if (ledger.owner_user_id !== user.id && ledger.party_user_id !== user.id) {
@@ -833,8 +1305,9 @@ export default {
 
       const confirmMatch = path.match(/^\/api\/ledgers\/([^/]+)\/transactions\/([^/]+)\/confirm$/);
       if (method === "POST" && confirmMatch) {
-        const ledgerId = decodeURIComponent(confirmMatch[1]);
-        const txId = decodeURIComponent(confirmMatch[2]);
+        const ledgerId = safeDecodeParam(confirmMatch[1]);
+        const txId = safeDecodeParam(confirmMatch[2]);
+        if (ledgerId === null || txId === null) return errorResponse("Invalid path parameter", 400);
         const body = await readBoundedJson(request);
         const status = String(body.status || "").trim().toUpperCase();
         if (status !== "CONFIRMED" && status !== "DISPUTED") {
@@ -864,6 +1337,7 @@ export default {
 
       if (method === "GET" && path === "/api/sync/pull") {
         const since = Math.max(0, Number(url.searchParams.get("since") || "0") || 0);
+        const afterId = String(url.searchParams.get("afterId") || "").trim();
         const now = Date.now();
         const ledgersRes = await env.DB.prepare(
           `SELECT * FROM shared_ledgers
@@ -874,15 +1348,27 @@ export default {
         const ledgerMap = new Map(ledgers.map((l) => [l.id, l]));
 
         let transactions = [];
+        let hasMore = false;
+        let nextSince = since;
+        let nextAfterId = "";
         if (ledgers.length > 0) {
           const txsRes = await env.DB.prepare(
             `SELECT st.* FROM shared_transactions st
              INNER JOIN shared_ledgers sl ON st.ledger_id = sl.id
-             WHERE (sl.owner_user_id = ? OR sl.party_user_id = ?) AND st.updated_at > ?
-             ORDER BY st.updated_at ASC
-             LIMIT 500`
-          ).bind(user.id, user.id, since).all();
-          transactions = (txsRes.results || [])
+             WHERE (sl.owner_user_id = ? OR sl.party_user_id = ?)
+               AND (st.updated_at > ? OR (st.updated_at = ? AND st.id > ?))
+             ORDER BY st.updated_at ASC, st.id ASC
+             LIMIT 501`
+          ).bind(user.id, user.id, since, since, afterId).all();
+          const allRows = txsRes.results || [];
+          hasMore = allRows.length > 500;
+          const pageRows = hasMore ? allRows.slice(0, 500) : allRows;
+          if (pageRows.length > 0) {
+            const lastRow = pageRows[pageRows.length - 1];
+            nextSince = Number(lastRow.updated_at || since);
+            nextAfterId = String(lastRow.id || "");
+          }
+          transactions = pageRows
             .map((row) => {
               const ldg = ledgerMap.get(row.ledger_id);
               return ldg ? serializeTxForUser(row, ldg, user.id) : null;
@@ -900,6 +1386,9 @@ export default {
         return jsonResponse({
           ok: true,
           serverTime: now,
+          hasMore,
+          nextSince,
+          nextAfterId,
           ledgers: ledgers.map((l) => serializeLedgerForUser(l, user.id)),
           transactions,
           incomingRequests: (pendingReqs.results || []).map((l) => serializeLedgerForUser(l, user.id))

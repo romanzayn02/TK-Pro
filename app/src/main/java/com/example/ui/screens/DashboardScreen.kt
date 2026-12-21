@@ -51,6 +51,7 @@ import androidx.compose.material.icons.filled.Storefront
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.TrendingDown
 import androidx.compose.material.icons.filled.TrendingUp
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -83,10 +84,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
 import coil.compose.AsyncImage
 import com.example.data.CustomerWithBalance
 import com.example.data.MoneyMath
+import com.example.data.PartySyncService
 import com.example.data.SharedLedgerDto
 import com.example.ui.AppStrings
 import com.example.ui.CustomerFilter
@@ -113,12 +116,14 @@ fun DashboardScreen(
     onFilterChange: (CustomerFilter) -> Unit,
     onOpenCustomerDetail: (Long) -> Unit,
     onOpenAddCustomer: () -> Unit,
+    onOpenAddCustomerWithPhone: (String) -> Unit = { onOpenAddCustomer() },
     onOpenQuickEntry: (String, Long?) -> Unit,
     onOpenSmsReminder: (CustomerWithBalance) -> Unit,
     onRetryOfflineSync: () -> Unit = {},
     onOpenWelcomeSetup: () -> Unit = {},
     incomingLinkRequests: List<SharedLedgerDto> = emptyList(),
     onRespondLinkRequest: (String, Boolean) -> Unit = { _, _ -> },
+    onConfirmPendingTransaction: (Long, Boolean) -> Unit = { _, _ -> },
     onSearchingChanged: (Boolean) -> Unit = {},
     onScanContactPhotos: () -> Unit = {},
     onPermissionMessage: (String) -> Unit = {},
@@ -128,19 +133,6 @@ fun DashboardScreen(
     val focusManager = LocalFocusManager.current
     val useDarkGlass = uiState.settings.useDarkGlassTheme
     val currency = uiState.settings.currencySymbol
-
-    val contactsPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) {
-            onScanContactPhotos()
-        } else {
-            onPermissionMessage(
-                if (strings.isBn) "⚠️ কন্টাক্ট ছবি স্ক্যান করতে Contacts অনুমতি প্রয়োজন"
-                else "⚠️ Contacts permission is required to scan contact photos"
-            )
-        }
-    }
 
     var isSearchFocused by remember { mutableStateOf(false) }
     val isSearching = isSearchFocused || uiState.searchQuery.isNotEmpty()
@@ -154,12 +146,6 @@ fun DashboardScreen(
         onSearchQueryChange("")
         isSearchFocused = false
         focusManager.clearFocus()
-    }
-
-    val hasMissingContactPhotos = remember(uiState.customersWithBalance) {
-        uiState.customersWithBalance.any {
-            it.customer.phone.isNotBlank() && it.customer.photoUri.isNullOrBlank()
-        }
     }
 
     LazyColumn(
@@ -253,7 +239,35 @@ fun DashboardScreen(
                                             overflow = TextOverflow.Ellipsis,
                                             modifier = Modifier.weight(1f, fill = false)
                                         )
-                                        if (isOfflineMode) {
+                                        if (uiState.isSyncing) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                                modifier = Modifier
+                                                    .defaultMinSize(minHeight = 32.dp)
+                                                    .clip(RoundedCornerShape(50))
+                                                    .background(TallyCyanRefraction.copy(alpha = 0.14f))
+                                                    .border(
+                                                        1.dp,
+                                                        TallyCyanRefraction.copy(alpha = 0.45f),
+                                                        RoundedCornerShape(50)
+                                                    )
+                                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                                                    .testTag("home_syncing_badge")
+                                            ) {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier.size(12.dp),
+                                                    strokeWidth = 1.8.dp,
+                                                    color = TallyCyanRefraction
+                                                )
+                                                Text(
+                                                    text = if (strings.isBn) "সিঙ্ক হচ্ছে..." else "Syncing...",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = TallyCyanRefraction,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                            }
+                                        } else if (isOfflineMode) {
                                             Row(
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -339,289 +353,131 @@ fun DashboardScreen(
                             }
                         }
 
-                        AnimatedVisibility(visible = uiState.isOfflineMode) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .defaultMinSize(minHeight = 48.dp)
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(TallyGoldAccent.copy(alpha = 0.14f))
-                                    .border(1.dp, TallyGoldAccent.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
-                                    .clickable { onRetryOfflineSync() }
-                                    .padding(horizontal = 12.dp, vertical = 10.dp)
-                                    .testTag("home_offline_sync_banner"),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.CloudOff,
-                                        contentDescription = null,
-                                        tint = TallyGoldAccent,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                    Text(
-                                        text = if (strings.isBn) {
-                                            when {
-                                                uiState.settings.hasPendingCloudSync ->
-                                                    "অফলাইন মোড: লেনদেন ফোনে সেভ আছে, অনলাইনে এলে অটো-সিঙ্ক হবে"
-                                                !uiState.isNetworkOnline ->
-                                                    "অফলাইন মোড: ইন্টারনেট সংযোগ নেই (সব তথ্য ফোনে সুরক্ষিত আছে)"
-                                                else ->
-                                                    "ক্লাউড সিঙ্ক বিরতি: পুনরায় চেষ্টা করতে ট্যাপ করুন"
-                                            }
-                                        } else {
-                                            when {
-                                                uiState.settings.hasPendingCloudSync ->
-                                                    "Offline Mode: Changes saved locally and will auto-sync when online"
-                                                !uiState.isNetworkOnline ->
-                                                    "Offline Mode: No internet connection (Data saved locally)"
-                                                else ->
-                                                    "Cloud sync paused (Tap to retry)"
-                                            }
-                                        },
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    )
-                                }
-                                if (uiState.settings.syncedGoogleDocId.isNotBlank() ||
-                                    uiState.settings.syncedGoogleSheetId.isNotBlank()
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Sync,
-                                        contentDescription = if (strings.isBn) "পুনরায় সিঙ্ক" else "Retry Sync",
-                                        tint = TallyGoldAccent,
-                                        modifier = Modifier
-                                            .padding(start = 8.dp)
-                                            .size(18.dp)
-                                    )
-                                }
-                            }
-                        }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            LiquidGlassCard(
-                                useDarkGlass = useDarkGlass,
-                                accentTint = TallyRubyRed,
-                                cornerRadius = 20.dp,
-                                onClick = { onFilterChange(CustomerFilter.RECEIVABLE) },
-                                testTag = "card_total_receivable",
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(14.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(28.dp)
-                                                .clip(CircleShape)
-                                                .background(TallyRubyRed.copy(alpha = 0.25f)),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.TrendingUp,
-                                                contentDescription = null,
-                                                tint = TallyRubyRed,
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                        }
-                                        Text(
-                                            text = strings.totalReceivable,
-                                            style = MaterialTheme.typography.titleMedium,
-                                            fontWeight = FontWeight.Bold,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                    AnimatedBalanceText(
-                                        amount = uiState.summary.totalReceivable,
-                                        currencySymbol = currency,
-                                        useBengaliDigits = strings.isBn,
-                                        style = MaterialTheme.typography.headlineMedium,
-                                        color = TallyRubyRed
-                                    )
-                                }
-                            }
-
-                            LiquidGlassCard(
-                                useDarkGlass = useDarkGlass,
-                                accentTint = TallyEmeraldGreen,
-                                cornerRadius = 20.dp,
-                                onClick = { onFilterChange(CustomerFilter.PAYABLE) },
-                                testTag = "card_total_payable",
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(14.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(28.dp)
-                                                .clip(CircleShape)
-                                                .background(TallyEmeraldGreen.copy(alpha = 0.25f)),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.TrendingDown,
-                                                contentDescription = null,
-                                                tint = TallyEmeraldGreen,
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                        }
-                                        Text(
-                                            text = strings.totalPayable,
-                                            style = MaterialTheme.typography.titleMedium,
-                                            fontWeight = FontWeight.Bold,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                    AnimatedBalanceText(
-                                        amount = uiState.summary.totalPayable,
-                                        currencySymbol = currency,
-                                        useBengaliDigits = strings.isBn,
-                                        style = MaterialTheme.typography.headlineMedium,
-                                        color = TallyEmeraldGreen
-                                    )
-                                }
-                            }
-                        }
-
                         val net = uiState.summary.netBalance
                         val netColor = when {
                             net >= MoneyMath.BALANCE_EPSILON -> TallyRubyRed
                             net <= -MoneyMath.BALANCE_EPSILON -> TallyEmeraldGreen
                             else -> MaterialTheme.colorScheme.primary
                         }
-                        LiquidGlassCard(
-                            useDarkGlass = useDarkGlass,
-                            accentTint = netColor,
-                            cornerRadius = 18.dp,
-                            testTag = "card_net_balance",
-                            modifier = Modifier.fillMaxWidth()
+                        val netStatusText = when {
+                            net >= MoneyMath.BALANCE_EPSILON ->
+                                if (strings.isBn) "নিট পাওনা" else "Net Receivable"
+                            net <= -MoneyMath.BALANCE_EPSILON ->
+                                if (strings.isBn) "নিট দেনা" else "Net Payable"
+                            else -> strings.settledBadge
+                        }
+                        val netSign = when {
+                            net >= MoneyMath.BALANCE_EPSILON -> "+"
+                            net <= -MoneyMath.BALANCE_EPSILON -> "-"
+                            else -> ""
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 2.dp, vertical = 2.dp)
+                                .testTag("card_net_balance"),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.AccountBalanceWallet,
-                                        contentDescription = null,
-                                        tint = netColor
-                                    )
-                                    Column {
-                                        Text(
-                                            text = strings.netBalance,
-                                            style = MaterialTheme.typography.titleMedium,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                        val netStatusText = when {
-                                            net >= MoneyMath.BALANCE_EPSILON ->
-                                                if (strings.isBn) "নিট পাওনা" else "Net Receivable"
-                                            net <= -MoneyMath.BALANCE_EPSILON ->
-                                                if (strings.isBn) "নিট দেনা" else "Net Payable"
-                                            else -> strings.settledBadge
-                                        }
-                                        Text(
-                                            text = netStatusText,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                }
-
-                                val netSign = when {
-                                    net >= MoneyMath.BALANCE_EPSILON -> "+"
-                                    net <= -MoneyMath.BALANCE_EPSILON -> "-"
-                                    else -> ""
-                                }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = netStatusText,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                                 AnimatedBalanceText(
                                     amount = net,
                                     currencySymbol = currency,
                                     useBengaliDigits = strings.isBn,
-                                    style = MaterialTheme.typography.headlineMedium,
+                                    style = MaterialTheme.typography.headlineLarge,
                                     color = netColor,
                                     prefix = netSign
                                 )
                             }
+                            Icon(
+                                imageVector = Icons.Default.AccountBalanceWallet,
+                                contentDescription = null,
+                                tint = netColor.copy(alpha = 0.85f),
+                                modifier = Modifier.size(28.dp)
+                            )
                         }
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            SpringyLiquidButton(
-                                onClick = { onOpenQuickEntry("DEBIT", null) },
-                                accentColor = TallyRubyRed,
-                                secondaryColor = Color(0xFFB71C1C),
-                                modifier = Modifier.weight(1f),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 12.dp),
-                                testTag = "quick_debit_entry_button"
+                            val recSelected = uiState.activeFilter == CustomerFilter.RECEIVABLE
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(15.dp))
+                                    .background(TallyRubyRed.copy(alpha = 0.10f))
+                                    .border(
+                                        width = if (recSelected) 1.5.dp else 1.dp,
+                                        color = if (recSelected) TallyRubyRed else TallyRubyRed.copy(alpha = 0.28f),
+                                        shape = RoundedCornerShape(15.dp)
+                                    )
+                                    .clickable {
+                                        onFilterChange(if (recSelected) CustomerFilter.ALL else CustomerFilter.RECEIVABLE)
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                                    .testTag("card_total_receivable"),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Icon(
-                                    imageVector = Icons.Default.ArrowUpward,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = strings.debitTitle,
-                                    style = MaterialTheme.typography.bodyMedium,
+                                    text = strings.receivableBadge,
+                                    style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
+                                )
+                                AnimatedBalanceText(
+                                    amount = uiState.summary.totalReceivable,
+                                    currencySymbol = currency,
+                                    useBengaliDigits = strings.isBn,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = TallyRubyRed
                                 )
                             }
 
-                            SpringyLiquidButton(
-                                onClick = { onOpenQuickEntry("CREDIT", null) },
-                                accentColor = TallyEmeraldGreen,
-                                secondaryColor = Color(0xFF059669),
-                                modifier = Modifier.weight(1f),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 12.dp),
-                                testTag = "quick_credit_entry_button"
+                            val paySelected = uiState.activeFilter == CustomerFilter.PAYABLE
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(15.dp))
+                                    .background(TallyEmeraldGreen.copy(alpha = 0.10f))
+                                    .border(
+                                        width = if (paySelected) 1.5.dp else 1.dp,
+                                        color = if (paySelected) TallyEmeraldGreen else TallyEmeraldGreen.copy(alpha = 0.28f),
+                                        shape = RoundedCornerShape(15.dp)
+                                    )
+                                    .clickable {
+                                        onFilterChange(if (paySelected) CustomerFilter.ALL else CustomerFilter.PAYABLE)
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                                    .testTag("card_total_payable"),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Icon(
-                                    imageVector = Icons.Default.ArrowDownward,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = strings.creditTitle,
-                                    style = MaterialTheme.typography.bodyMedium,
+                                    text = strings.payableBadge,
+                                    style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
+                                )
+                                AnimatedBalanceText(
+                                    amount = uiState.summary.totalPayable,
+                                    currencySymbol = currency,
+                                    useBengaliDigits = strings.isBn,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = TallyEmeraldGreen
                                 )
                             }
                         }
@@ -700,6 +556,150 @@ fun DashboardScreen(
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1c. Incoming Pending Transaction Confirmation Banner (1-tap confirm/dispute from Home)
+        if (uiState.pendingIncomingTransactions.isNotEmpty() && !isSearching) {
+            item(key = "pending_incoming_tx_banner") {
+                val pendingList = uiState.pendingIncomingTransactions
+                val countLabel = if (strings.isBn) {
+                    LocalizationProvider.toBengaliDigits(pendingList.size.toString())
+                } else {
+                    pendingList.size.toString()
+                }
+                LiquidGlassCard(
+                    useDarkGlass = useDarkGlass,
+                    accentTint = TallyGoldAccent,
+                    cornerRadius = 20.dp,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = if (strings.isBn) "🔔 কনফার্ম বাকি ($countLabel)" else "🔔 Pending Confirmations ($countLabel)",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = TallyGoldAccent,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = if (strings.isBn) "১ ট্যাপে নিশ্চিত" else "1-tap verify",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        pendingList.take(5).forEach { pending ->
+                            val tx = pending.transaction
+                            val isDebit = MoneyMath.normalizeTxType(tx.type) == "DEBIT"
+                            val dirWord = if (isDebit) strings.debitShort else strings.creditShort
+                            val dirColor = if (isDebit) TallyRubyRed else TallyEmeraldGreen
+                            val amtText = LocalizationProvider.formatAmount(tx.amount, currency, strings.isBn)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(
+                                        if (useDarkGlass) Color(0xFF1E293B).copy(alpha = 0.65f)
+                                        else Color.White.copy(alpha = 0.78f)
+                                    )
+                                    .border(
+                                        0.8.dp,
+                                        TallyGoldAccent.copy(alpha = 0.30f),
+                                        RoundedCornerShape(14.dp)
+                                    )
+                                    .clickable { onOpenCustomerDetail(tx.customerId) }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(end = 8.dp)
+                                ) {
+                                    Text(
+                                        text = pending.customerName,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "$dirWord • $amtText",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = dirColor,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1
+                                        )
+                                    }
+                                    if (tx.note.isNotBlank()) {
+                                        Text(
+                                            text = tx.note,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    SpringyLiquidButton(
+                                        onClick = { onConfirmPendingTransaction(tx.id, true) },
+                                        accentColor = TallyEmeraldGreen,
+                                        secondaryColor = Color(0xFF059669),
+                                        contentPadding = PaddingValues(horizontal = 9.dp, vertical = 6.dp),
+                                        testTag = "home_confirm_tx_${tx.id}"
+                                    ) {
+                                        Text(
+                                            text = if (strings.isBn) "✓ ঠিক" else "✓ OK",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                    SpringyLiquidButton(
+                                        onClick = { onConfirmPendingTransaction(tx.id, false) },
+                                        accentColor = TallyRubyRed,
+                                        secondaryColor = Color(0xFFB71C1C),
+                                        contentPadding = PaddingValues(horizontal = 9.dp, vertical = 6.dp),
+                                        testTag = "home_dispute_tx_${tx.id}"
+                                    ) {
+                                        Text(
+                                            text = if (strings.isBn) "✕" else "✕",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        if (pendingList.size > 5) {
+                            val extra = pendingList.size - 5
+                            val extraText = if (strings.isBn) {
+                                "+ আরও ${LocalizationProvider.toBengaliDigits(extra.toString())} টি অপেক্ষমান"
+                            } else {
+                                "+ $extra more pending"
+                            }
+                            Text(
+                                text = extraText,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                     }
                 }
@@ -812,33 +812,6 @@ fun DashboardScreen(
                             accentColor = TallyGoldAccent,
                             testTag = "filter_chip_supplier"
                         )
-                        if (hasMissingContactPhotos) {
-                            LiquidFilterChip(
-                                label = if (strings.isBn) "📇 কন্টাক্ট ছবি স্ক্যান" else "📇 Scan Contact Photos",
-                                selected = false,
-                                onClick = {
-                                    val hasPerm = ContextCompat.checkSelfPermission(
-                                        context,
-                                        Manifest.permission.READ_CONTACTS
-                                    ) == PackageManager.PERMISSION_GRANTED
-                                    if (hasPerm) {
-                                        onScanContactPhotos()
-                                    } else {
-                                        contactsPermissionLauncher.safeLaunch(
-                                            input = Manifest.permission.READ_CONTACTS,
-                                            onUnavailable = {
-                                                onPermissionMessage(
-                                                    if (strings.isBn) "অনুমতি ডায়ালগ খোলা যায়নি" else "Permission prompt unavailable"
-                                                )
-                                            }
-                                        )
-                                    }
-                                },
-                                useDarkGlass = useDarkGlass,
-                                accentColor = TallyCyanRefraction,
-                                testTag = "dashboard_scan_contact_photos_chip"
-                            )
-                        }
                     }
                 }
             }
@@ -894,6 +867,28 @@ fun DashboardScreen(
                             textAlign = TextAlign.Center
                         )
                         if (isFilteredEmpty) {
+                            val normQueryPhone = PartySyncService.normalizePhoneNumber(uiState.searchQuery)
+                            if (normQueryPhone.length >= 10) {
+                                SpringyLiquidButton(
+                                    onClick = {
+                                        onOpenAddCustomerWithPhone(uiState.searchQuery.trim())
+                                    },
+                                    accentColor = TallyEmeraldGreen,
+                                    secondaryColor = Color(0xFF059669),
+                                    testTag = "add_or_find_searched_phone_button"
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.PersonAdd,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = if (strings.isBn) "এই নম্বর যোগ করুন / খুঁজুন" else "Add / Find This Number",
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
                             SpringyLiquidButton(
                                 onClick = {
                                     onSearchQueryChange("")
@@ -968,7 +963,9 @@ fun DashboardScreen(
                     strings = strings,
                     currency = currency,
                     useDarkGlass = useDarkGlass,
+                    pendingCount = uiState.pendingCountByCustomerId[item.customer.id] ?: 0,
                     isSearching = isSearching,
+                    showQuickActions = uiState.settings.showCardQuickActions,
                     onCardClick = { onOpenCustomerDetail(item.customer.id) },
                     onDirectCall = {
                         IntentHelpers.safeLaunchDialer(
@@ -976,7 +973,8 @@ fun DashboardScreen(
                             rawPhone = item.customer.phone,
                             onUnavailable = {
                                 onPermissionMessage(
-                                    if (strings.isBn) "⚠️ এই ডিভাইসে ফোন ডায়ালার অ্যাপ নেই" else "⚠️ No phone dialer available on this device"
+                                    if (strings.isBn) "ফোন নম্বর যুক্ত নেই বা ডায়ালার খোলা যায়নি"
+                                    else "No phone number saved or dialer unavailable"
                                 )
                             }
                         )
@@ -997,12 +995,14 @@ private fun CustomerLedgerRowCard(
     strings: AppStrings,
     currency: String,
     useDarkGlass: Boolean,
+    pendingCount: Int = 0,
     isSearching: Boolean = false,
+    showQuickActions: Boolean = false,
     onCardClick: () -> Unit,
-    onDirectCall: () -> Unit,
-    onSmsReminder: () -> Unit,
-    onQuickDebit: () -> Unit,
-    onQuickCredit: () -> Unit,
+    onDirectCall: () -> Unit = {},
+    onSmsReminder: () -> Unit = {},
+    onQuickDebit: () -> Unit = {},
+    onQuickCredit: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val net = item.netBalance
@@ -1016,11 +1016,12 @@ private fun CustomerLedgerRowCard(
         net <= -MoneyMath.BALANCE_EPSILON -> strings.payableBadge
         else -> strings.settledBadge
     }
+    val overlapRingColor = if (useDarkGlass) Color(0xFF162235) else Color(0xFFFDFEFF)
 
     LiquidGlassCard(
         useDarkGlass = useDarkGlass,
         accentTint = badgeColor,
-        cornerRadius = 22.dp,
+        cornerRadius = 20.dp,
         onClick = onCardClick,
         testTag = "customer_card_${item.customer.id}",
         modifier = modifier.fillMaxWidth()
@@ -1028,8 +1029,8 @@ private fun CustomerLedgerRowCard(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1045,7 +1046,7 @@ private fun CustomerLedgerRowCard(
                     val customerPhoto = item.customer.photoUri?.trim().orEmpty()
                     Box(
                         modifier = Modifier
-                            .size(48.dp)
+                            .size(44.dp)
                             .clip(CircleShape)
                             .background(avatarColor.copy(alpha = 0.24f))
                             .border(1.5.dp, avatarColor, CircleShape),
@@ -1063,7 +1064,7 @@ private fun CustomerLedgerRowCard(
                         } else {
                             Text(
                                 text = item.customer.name.trim().take(1).uppercase(),
-                                style = MaterialTheme.typography.titleLarge,
+                                style = MaterialTheme.typography.titleMedium,
                                 color = avatarColor,
                                 fontWeight = FontWeight.Bold
                             )
@@ -1083,6 +1084,27 @@ private fun CustomerLedgerRowCard(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f, fill = false)
                             )
+                            if (pendingCount > 0) {
+                                val pText = if (strings.isBn) {
+                                    "${LocalizationProvider.toBengaliDigits(pendingCount.toString())} নতুন"
+                                } else {
+                                    "$pendingCount New"
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(TallyGoldAccent.copy(alpha = 0.22f))
+                                        .border(0.8.dp, TallyGoldAccent.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                ) {
+                                    Text(
+                                        text = pText,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = TallyGoldAccent,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
                             if (item.customer.partyType == "SUPPLIER") {
                                 Box(
                                     modifier = Modifier
@@ -1092,8 +1114,9 @@ private fun CustomerLedgerRowCard(
                                 ) {
                                     Text(
                                         text = strings.partyTypeSupplier,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = TallyGoldAccent
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = TallyGoldAccent,
+                                        fontWeight = FontWeight.Bold
                                     )
                                 }
                             }
@@ -1123,7 +1146,7 @@ private fun CustomerLedgerRowCard(
                             text = item.customer.phone.ifBlank {
                                 if (strings.isBn) "নম্বর যুক্ত নেই" else "No phone"
                             },
-                            style = MaterialTheme.typography.bodyMedium,
+                            style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
@@ -1134,7 +1157,7 @@ private fun CustomerLedgerRowCard(
                 Column(horizontalAlignment = Alignment.End) {
                     Text(
                         text = LocalizationProvider.formatAmount(abs(net), currency, strings.isBn),
-                        style = MaterialTheme.typography.titleLarge,
+                        style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                         color = badgeColor,
                         maxLines = 1,
@@ -1143,13 +1166,13 @@ private fun CustomerLedgerRowCard(
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(50))
-                            .background(badgeColor.copy(alpha = 0.2f))
-                            .border(1.dp, badgeColor.copy(alpha = 0.6f), RoundedCornerShape(50))
-                            .padding(horizontal = 10.dp, vertical = 2.dp)
+                            .background(badgeColor.copy(alpha = 0.18f))
+                            .border(1.dp, badgeColor.copy(alpha = 0.55f), RoundedCornerShape(50))
+                            .padding(horizontal = 8.dp, vertical = 2.dp)
                     ) {
                         Text(
                             text = badgeLabel,
-                            style = MaterialTheme.typography.bodyMedium,
+                            style = MaterialTheme.typography.labelSmall,
                             color = badgeColor,
                             fontWeight = FontWeight.Bold
                         )
@@ -1157,87 +1180,97 @@ private fun CustomerLedgerRowCard(
                 }
             }
 
+            // Compact Slightly-Overlapping Quick Action Pairs (Call+SMS left, ↑+↓ right)
             AnimatedVisibility(
-                visible = !isSearching,
+                visible = showQuickActions && !isSearching,
                 enter = fadeIn(animationSpec = spring(stiffness = Spring.StiffnessMediumLow)) +
                     expandVertically(animationSpec = spring(stiffness = Spring.StiffnessMediumLow)),
                 exit = fadeOut(animationSpec = spring(stiffness = Spring.StiffnessMedium)) +
                     shrinkVertically(animationSpec = spring(stiffness = Spring.StiffnessMedium))
             ) {
-                val hasPhone = item.customer.phone.isNotBlank()
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        IconButton(
-                            onClick = onDirectCall,
-                            enabled = hasPhone,
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy((-7).dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
                             modifier = Modifier
-                                .size(48.dp)
+                                .size(34.dp)
                                 .clip(CircleShape)
-                                .background(
-                                    if (hasPhone) TallyEmeraldGreen.copy(alpha = 0.18f)
-                                    else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
-                                )
-                                .testTag("call_customer_button_${item.customer.id}")
+                                .background(TallyEmeraldGreen.copy(alpha = 0.18f))
+                                .border(1.8.dp, overlapRingColor, CircleShape)
+                                .clickable(onClick = onDirectCall)
+                                .testTag("call_customer_button_${item.customer.id}"),
+                            contentAlignment = Alignment.Center
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Call,
                                 contentDescription = strings.callDirect,
-                                tint = if (hasPhone) TallyEmeraldGreen else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
-                                modifier = Modifier.size(20.dp)
+                                tint = TallyEmeraldGreen,
+                                modifier = Modifier.size(16.dp)
                             )
                         }
-                        IconButton(
-                            onClick = onSmsReminder,
+                        Box(
                             modifier = Modifier
-                                .size(48.dp)
+                                .zIndex(1f)
+                                .size(34.dp)
                                 .clip(CircleShape)
-                                .background(TallyGoldAccent.copy(alpha = 0.18f))
-                                .testTag("sms_customer_button_${item.customer.id}")
+                                .background(TallyGoldAccent.copy(alpha = 0.22f))
+                                .border(1.8.dp, overlapRingColor, CircleShape)
+                                .clickable(onClick = onSmsReminder)
+                                .testTag("sms_customer_button_${item.customer.id}"),
+                            contentAlignment = Alignment.Center
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Sms,
                                 contentDescription = strings.smsReminder,
                                 tint = TallyGoldAccent,
-                                modifier = Modifier.size(20.dp)
+                                modifier = Modifier.size(16.dp)
                             )
                         }
                     }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        IconButton(
-                            onClick = onQuickDebit,
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy((-7).dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
                             modifier = Modifier
-                                .size(48.dp)
+                                .size(34.dp)
                                 .clip(CircleShape)
                                 .background(TallyRubyRed.copy(alpha = 0.18f))
-                                .border(1.dp, TallyRubyRed.copy(alpha = 0.5f), CircleShape)
-                                .testTag("customer_quick_debit_${item.customer.id}")
+                                .border(1.8.dp, overlapRingColor, CircleShape)
+                                .clickable(onClick = onQuickDebit)
+                                .testTag("customer_quick_debit_${item.customer.id}"),
+                            contentAlignment = Alignment.Center
                         ) {
                             Icon(
                                 imageVector = Icons.Default.ArrowUpward,
                                 contentDescription = strings.debitShort,
                                 tint = TallyRubyRed,
-                                modifier = Modifier.size(20.dp)
+                                modifier = Modifier.size(16.dp)
                             )
                         }
-                        IconButton(
-                            onClick = onQuickCredit,
+                        Box(
                             modifier = Modifier
-                                .size(48.dp)
+                                .zIndex(1f)
+                                .size(34.dp)
                                 .clip(CircleShape)
-                                .background(TallyEmeraldGreen.copy(alpha = 0.18f))
-                                .border(1.dp, TallyEmeraldGreen.copy(alpha = 0.5f), CircleShape)
-                                .testTag("customer_quick_credit_${item.customer.id}")
+                                .background(TallyEmeraldGreen.copy(alpha = 0.22f))
+                                .border(1.8.dp, overlapRingColor, CircleShape)
+                                .clickable(onClick = onQuickCredit)
+                                .testTag("customer_quick_credit_${item.customer.id}"),
+                            contentAlignment = Alignment.Center
                         ) {
                             Icon(
                                 imageVector = Icons.Default.ArrowDownward,
                                 contentDescription = strings.creditShort,
                                 tint = TallyEmeraldGreen,
-                                modifier = Modifier.size(20.dp)
+                                modifier = Modifier.size(16.dp)
                             )
                         }
                     }

@@ -18,6 +18,8 @@ CREATE TABLE IF NOT EXISTS shared_ledgers (
   owner_phone TEXT NOT NULL DEFAULT '',
   party_name TEXT NOT NULL,
   party_phone_normalized TEXT NOT NULL DEFAULT '',
+  party_type TEXT NOT NULL DEFAULT 'CUSTOMER',
+  party_address TEXT NOT NULL DEFAULT '',
   party_user_id TEXT,
   party_customer_uuid TEXT,
   status TEXT NOT NULL DEFAULT 'WEB_ONLY',
@@ -50,3 +52,12 @@ CREATE TABLE IF NOT EXISTS shared_transactions (
   updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_tx_ledger_updated ON shared_transactions(ledger_id, updated_at);
+
+CREATE TABLE IF NOT EXISTS web_login_codes (
+  code_hash TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  used INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_web_codes_expires ON web_login_codes(expires_at);

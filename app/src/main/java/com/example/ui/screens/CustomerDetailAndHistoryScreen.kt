@@ -11,6 +11,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -91,7 +93,8 @@ internal fun buildSingleTransactionShareText(
     isBn: Boolean,
     businessName: String = "",
     ownerPhone: String = "",
-    liveStatementUrl: String? = null
+    liveStatementUrl: String? = null,
+    isIndividual: Boolean = false
 ): String {
     val isDebit = MoneyMath.normalizeTxType(transaction.type) == "DEBIT"
     val amountFormatted = LocalizationProvider.formatAmount(transaction.amount, currency, isBn)
@@ -103,19 +106,22 @@ internal fun buildSingleTransactionShareText(
 
     return buildString {
         if (isBn) {
+            val headerTag = if (isIndividual) "লেনদেনের তথ্য" else "লেনদেন রশিদ"
             if (cleanSender.isNotEmpty()) {
-                append("🧾 *$cleanSender — লেনদেন রশিদ*\n")
+                append("🧾 *$cleanSender — $headerTag*\n")
             } else {
-                append("🧾 *লেনদেন রশিদ*\n")
+                append("🧾 *$headerTag*\n")
             }
             append("────────────────────\n")
             if (!customerName.isNullOrBlank()) {
-                append("গ্রাহক: *$customerName*\n")
+                append("${if (isIndividual) "নাম" else "গ্রাহক"}: *$customerName*\n")
             }
             if (isDebit) {
-                append("ধরন: *বাকি যুক্ত* (+ $amountFormatted)\n")
+                val word = if (isIndividual) "দিয়েছি / পাওনা" else "বাকি যুক্ত"
+                append("ধরন: *$word* (+ $amountFormatted)\n")
             } else {
-                append("ধরন: *জমা / পরিশোধ গৃহীত* ($amountFormatted)\n")
+                val word = if (isIndividual) "পেয়েছি / পরিশোধ" else "জমা / পরিশোধ গৃহীত"
+                append("ধরন: *$word* ($amountFormatted)\n")
             }
             append("তারিখ ও সময়: $dateFormatted\n")
             if (methodLabel.isNotBlank()) {
@@ -132,9 +138,9 @@ internal fun buildSingleTransactionShareText(
                 append("────────────────────\n")
                 when {
                     balanceAfterTransaction >= MoneyMath.BALANCE_EPSILON ->
-                        append("এই লেনদেনের পর মোট বকেয়া: *$balFormatted*\n")
+                        append("এই লেনদেনের পর ${if (isIndividual) "মোট পাওনা" else "মোট বকেয়া"}: *$balFormatted*\n")
                     balanceAfterTransaction <= -MoneyMath.BALANCE_EPSILON ->
-                        append("এই লেনদেনের পর অগ্রিম জমা: *$balFormatted*\n")
+                        append("এই লেনদেনের পর ${if (isIndividual) "মোট দেনা/জমা" else "অগ্রিম জমা"}: *$balFormatted*\n")
                     else ->
                         append("এই লেনদেনের পর হিসাব পরিশোধিত (*$currency ০*)\n")
                 }
@@ -146,19 +152,22 @@ internal fun buildSingleTransactionShareText(
                 append("যোগাযোগ: ${LocalizationProvider.toBengaliDigits(cleanPhone)}")
             }
         } else {
+            val headerTag = if (isIndividual) "Entry Summary" else "Transaction Receipt"
             if (cleanSender.isNotEmpty()) {
-                append("🧾 *$cleanSender — Transaction Receipt*\n")
+                append("🧾 *$cleanSender — $headerTag*\n")
             } else {
-                append("🧾 *Transaction Receipt*\n")
+                append("🧾 *$headerTag*\n")
             }
             append("────────────────────\n")
             if (!customerName.isNullOrBlank()) {
-                append("Party: *$customerName*\n")
+                append("${if (isIndividual) "Name" else "Party"}: *$customerName*\n")
             }
             if (isDebit) {
-                append("Entry: *Due Added* ($amountFormatted)\n")
+                val word = if (isIndividual) "Gave / Lent" else "Due Added"
+                append("Entry: *$word* ($amountFormatted)\n")
             } else {
-                append("Entry: *Payment Received* ($amountFormatted)\n")
+                val word = if (isIndividual) "Got / Received" else "Payment Received"
+                append("Entry: *$word* ($amountFormatted)\n")
             }
             append("Date & Time: $dateFormatted\n")
             if (methodLabel.isNotBlank()) {
@@ -175,9 +184,9 @@ internal fun buildSingleTransactionShareText(
                 append("────────────────────\n")
                 when {
                     balanceAfterTransaction >= MoneyMath.BALANCE_EPSILON ->
-                        append("Total due after entry: *$balFormatted*\n")
+                        append("${if (isIndividual) "Balance to receive after entry" else "Total due after entry"}: *$balFormatted*\n")
                     balanceAfterTransaction <= -MoneyMath.BALANCE_EPSILON ->
-                        append("Advance credit after entry: *$balFormatted*\n")
+                        append("${if (isIndividual) "Balance to pay after entry" else "Advance credit after entry"}: *$balFormatted*\n")
                     else ->
                         append("Account settled after entry (*$currency 0*)\n")
                 }
@@ -199,7 +208,8 @@ internal fun buildCustomerLedgerStatementText(
     isBn: Boolean,
     businessName: String = "",
     ownerPhone: String = "",
-    liveStatementUrl: String? = null
+    liveStatementUrl: String? = null,
+    isIndividual: Boolean = false
 ): String {
     val customer = customerDetail.customer
     val net = customerDetail.netBalance
@@ -216,19 +226,23 @@ internal fun buildCustomerLedgerStatementText(
             }
             append("────────────────────\n")
             append("নাম: *${customer.name}*\n")
-            append("মোট বাকি: ${LocalizationProvider.formatAmount(customerDetail.totalDebit, currency, true)}\n")
-            append("মোট জমা: ${LocalizationProvider.formatAmount(customerDetail.totalCredit, currency, true)}\n")
+            append("${if (isIndividual) "মোট দিয়েছি" else "মোট বাকি"}: ${LocalizationProvider.formatAmount(customerDetail.totalDebit, currency, true)}\n")
+            append("${if (isIndividual) "মোট পেয়েছি" else "মোট জমা"}: ${LocalizationProvider.formatAmount(customerDetail.totalCredit, currency, true)}\n")
             val netFormatted = LocalizationProvider.formatAmount(abs(net), currency, true)
             when {
-                net >= MoneyMath.BALANCE_EPSILON -> append("বর্তমান মোট বকেয়া: *$netFormatted*\n")
-                net <= -MoneyMath.BALANCE_EPSILON -> append("বর্তমান অগ্রিম জমা: *$netFormatted*\n")
+                net >= MoneyMath.BALANCE_EPSILON -> append("বর্তমান ${if (isIndividual) "পাওনা" else "মোট বকেয়া"}: *$netFormatted*\n")
+                net <= -MoneyMath.BALANCE_EPSILON -> append("বর্তমান ${if (isIndividual) "দেনা/জমা" else "অগ্রিম জমা"}: *$netFormatted*\n")
                 else -> append("বর্তমান অবস্থা: *সম্পূর্ণ পরিশোধিত ($currency ০)*\n")
             }
             if (transactions.isNotEmpty()) {
                 append("────────────────────\n")
                 append("*সাম্প্রতিক লেনদেন:*\n")
                 transactions.take(15).forEach { tx ->
-                    val txWord = if (MoneyMath.normalizeTxType(tx.type) == "DEBIT") "বাকি" else "জমা"
+                    val txWord = if (MoneyMath.normalizeTxType(tx.type) == "DEBIT") {
+                        if (isIndividual) "দিয়েছি" else "বাকি"
+                    } else {
+                        if (isIndividual) "পেয়েছি" else "জমা"
+                    }
                     val tAmt = LocalizationProvider.formatAmount(tx.amount, currency, true)
                     val tDate = LocalizationProvider.formatTimestamp(tx.timestamp, true)
                     val catTag = if (tx.category.isNotBlank()) " (${tx.category})" else ""
@@ -245,26 +259,31 @@ internal fun buildCustomerLedgerStatementText(
                 append("যোগাযোগ: ${LocalizationProvider.toBengaliDigits(cleanPhone)}")
             }
         } else {
+            val stTag = if (isIndividual) "Shared Account Summary" else "Account Statement"
             if (cleanSender.isNotEmpty()) {
-                append("📊 *$cleanSender — Account Statement*\n")
+                append("📊 *$cleanSender — $stTag*\n")
             } else {
-                append("📊 *Account Statement*\n")
+                append("📊 *$stTag*\n")
             }
             append("────────────────────\n")
-            append("Party: *${customer.name}*\n")
-            append("Total Due Added: ${LocalizationProvider.formatAmount(customerDetail.totalDebit, currency, false)}\n")
-            append("Total Paid / Received: ${LocalizationProvider.formatAmount(customerDetail.totalCredit, currency, false)}\n")
+            append("${if (isIndividual) "Name" else "Party"}: *${customer.name}*\n")
+            append("${if (isIndividual) "Total Gave / Lent" else "Total Due Added"}: ${LocalizationProvider.formatAmount(customerDetail.totalDebit, currency, false)}\n")
+            append("${if (isIndividual) "Total Got / Received" else "Total Paid / Received"}: ${LocalizationProvider.formatAmount(customerDetail.totalCredit, currency, false)}\n")
             val netFormatted = LocalizationProvider.formatAmount(abs(net), currency, false)
             when {
-                net >= MoneyMath.BALANCE_EPSILON -> append("Current Total Due: *$netFormatted*\n")
-                net <= -MoneyMath.BALANCE_EPSILON -> append("Current Advance Credit: *$netFormatted*\n")
+                net >= MoneyMath.BALANCE_EPSILON -> append("${if (isIndividual) "Current To Receive" else "Current Total Due"}: *$netFormatted*\n")
+                net <= -MoneyMath.BALANCE_EPSILON -> append("${if (isIndividual) "Current To Pay" else "Current Advance Credit"}: *$netFormatted*\n")
                 else -> append("Current Status: *Settled ($currency 0)*\n")
             }
             if (transactions.isNotEmpty()) {
                 append("────────────────────\n")
                 append("*Recent Transactions:*\n")
                 transactions.take(15).forEach { tx ->
-                    val txWord = if (MoneyMath.normalizeTxType(tx.type) == "DEBIT") "Due" else "Paid"
+                    val txWord = if (MoneyMath.normalizeTxType(tx.type) == "DEBIT") {
+                        if (isIndividual) "Gave" else "Due"
+                    } else {
+                        if (isIndividual) "Got" else "Paid"
+                    }
                     val tAmt = LocalizationProvider.formatAmount(tx.amount, currency, false)
                     val tDate = LocalizationProvider.formatTimestamp(tx.timestamp, false)
                     val catTag = if (tx.category.isNotBlank()) " (${tx.category})" else ""
@@ -305,7 +324,8 @@ private fun shareSingleTransaction(
         isBn = strings.isBn,
         businessName = businessName,
         ownerPhone = ownerPhone,
-        liveStatementUrl = liveStatementUrl
+        liveStatementUrl = liveStatementUrl,
+        isIndividual = strings.isIndividual
     )
 
     IntentHelpers.safeLaunchWhatsApp(
@@ -335,7 +355,8 @@ private fun shareCustomerLedgerStatement(
         isBn = strings.isBn,
         businessName = businessName,
         ownerPhone = ownerPhone,
-        liveStatementUrl = liveStatementUrl
+        liveStatementUrl = liveStatementUrl,
+        isIndividual = strings.isIndividual
     )
 
     IntentHelpers.safeLaunchWhatsApp(
@@ -485,7 +506,7 @@ fun CustomerDetailScreen(
                                 IconButton(
                                     onClick = onBack,
                                     modifier = Modifier
-                                        .size(48.dp)
+                                        .size(40.dp)
                                         .clip(CircleShape)
                                         .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f))
                                         .testTag("back_from_customer_detail_button")
@@ -493,7 +514,8 @@ fun CustomerDetailScreen(
                                     Icon(
                                         imageVector = Icons.AutoMirrored.Filled.ArrowBack,
                                         contentDescription = if (strings.isBn) "পেছনে যান" else "Back",
-                                        tint = MaterialTheme.colorScheme.onSurface
+                                        tint = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.size(18.dp)
                                     )
                                 }
 
@@ -570,7 +592,7 @@ fun CustomerDetailScreen(
                                     )
                                     Text(
                                         text = buildString {
-                                            append(customer.phone.ifBlank { "---" })
+                                            append(LocalizationProvider.formatPhoneDisplay(customer.phone).ifBlank { "---" })
                                             if (customer.address.isNotBlank()) {
                                                 append(" • ")
                                                 append(customer.address)
@@ -604,7 +626,7 @@ fun CustomerDetailScreen(
 
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 IconButton(
                                     onClick = {
@@ -628,7 +650,7 @@ fun CustomerDetailScreen(
                                         )
                                     },
                                     modifier = Modifier
-                                        .size(48.dp)
+                                        .size(40.dp)
                                         .clip(CircleShape)
                                         .background(TallyCyanRefraction.copy(alpha = 0.18f))
                                         .border(1.dp, TallyCyanRefraction.copy(alpha = 0.5f), CircleShape)
@@ -638,14 +660,14 @@ fun CustomerDetailScreen(
                                         imageVector = Icons.Default.Share,
                                         contentDescription = if (strings.isBn) "হিসাব শেয়ার" else "Share Statement",
                                         tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(20.dp)
+                                        modifier = Modifier.size(18.dp)
                                     )
                                 }
 
                                 IconButton(
                                     onClick = { showDeleteCustomerConfirm = true },
                                     modifier = Modifier
-                                        .size(48.dp)
+                                        .size(40.dp)
                                         .clip(CircleShape)
                                         .background(TallyRubyRed.copy(alpha = 0.16f))
                                         .testTag("delete_customer_button")
@@ -654,7 +676,7 @@ fun CustomerDetailScreen(
                                         imageVector = Icons.Default.DeleteOutline,
                                         contentDescription = strings.deleteButton,
                                         tint = TallyRubyRed,
-                                        modifier = Modifier.size(20.dp)
+                                        modifier = Modifier.size(18.dp)
                                     )
                                 }
                             }
@@ -695,86 +717,128 @@ fun CustomerDetailScreen(
                         }
 
                         val hasPhone = customer.phone.isNotBlank()
+                        val isLinked = customer.sharedLinkStatus == "LINKED"
+                        val syncTint = if (isLinked) TallyEmeraldGreen else TallyCyanRefraction
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            SpringyLiquidButton(
-                                onClick = {
-                                    IntentHelpers.safeLaunchDialer(
-                                        context = context,
-                                        rawPhone = customer.phone,
-                                        onUnavailable = {
-                                            onErrorMessage(
-                                                if (strings.isBn) "⚠️ ফোন নম্বর নেই বা ডায়ালার অ্যাপ পাওয়া যায়নি"
-                                                else "⚠️ No phone number or dialer unavailable"
-                                            )
-                                        }
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(42.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(
+                                        if (hasPhone) TallyEmeraldGreen.copy(alpha = 0.14f)
+                                        else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
                                     )
-                                },
-                                accentColor = if (hasPhone) TallyEmeraldGreen else MaterialTheme.colorScheme.surfaceVariant,
-                                secondaryColor = if (hasPhone) Color(0xFF059669) else MaterialTheme.colorScheme.surfaceVariant,
-                                modifier = Modifier.weight(1f),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                                testTag = "detail_direct_dial_button"
+                                    .border(
+                                        1.dp,
+                                        if (hasPhone) TallyEmeraldGreen.copy(alpha = 0.36f)
+                                        else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
+                                        RoundedCornerShape(14.dp)
+                                    )
+                                    .clickable(enabled = hasPhone) {
+                                        IntentHelpers.safeLaunchDialer(
+                                            context = context,
+                                            rawPhone = customer.phone,
+                                            onUnavailable = {
+                                                onErrorMessage(
+                                                    if (strings.isBn) "⚠️ ফোন নম্বর নেই বা ডায়ালার অ্যাপ পাওয়া যায়নি"
+                                                    else "⚠️ No phone number or dialer unavailable"
+                                                )
+                                            }
+                                        )
+                                    }
+                                    .padding(horizontal = 8.dp)
+                                    .testTag("detail_direct_dial_button"),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
+                                val tint = if (hasPhone) TallyEmeraldGreen else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.48f)
                                 Icon(
                                     imageVector = Icons.Default.Call,
                                     contentDescription = strings.callDirect,
-                                    modifier = Modifier.size(18.dp)
+                                    tint = tint,
+                                    modifier = Modifier.size(16.dp)
                                 )
-                                Spacer(modifier = Modifier.width(6.dp))
+                                Spacer(modifier = Modifier.width(5.dp))
                                 Text(
-                                    text = strings.callDirect,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.Bold
+                                    text = if (strings.isBn) "কল" else "Call",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = tint,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
 
-                            SpringyLiquidButton(
-                                onClick = onOpenSmsReminder,
-                                accentColor = TallyGoldAccent,
-                                secondaryColor = Color(0xFFE65100),
-                                modifier = Modifier.weight(1.2f),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                                testTag = "detail_sms_reminder_button"
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(42.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(TallyGoldAccent.copy(alpha = 0.14f))
+                                    .border(1.dp, TallyGoldAccent.copy(alpha = 0.36f), RoundedCornerShape(14.dp))
+                                    .clickable { onOpenSmsReminder() }
+                                    .padding(horizontal = 8.dp)
+                                    .testTag("detail_sms_reminder_button"),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.Sms,
                                     contentDescription = strings.smsReminder,
-                                    modifier = Modifier.size(18.dp)
+                                    tint = TallyGoldAccent,
+                                    modifier = Modifier.size(16.dp)
                                 )
-                                Spacer(modifier = Modifier.width(6.dp))
+                                Spacer(modifier = Modifier.width(5.dp))
                                 Text(
-                                    text = strings.smsReminder,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.Bold
+                                    text = if (strings.isIndividual) {
+                                        if (strings.isBn) "মেসেজ" else "Message"
+                                    } else {
+                                        if (strings.isBn) "তাগাদা" else "Remind"
+                                    },
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = TallyGoldAccent,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
-                        }
 
-                        SpringyLiquidButton(
-                            onClick = onOpenPartySync,
-                            accentColor = if (customer.sharedLinkStatus == "LINKED") TallyEmeraldGreen else TallyCyanRefraction,
-                            secondaryColor = if (customer.sharedLinkStatus == "LINKED") Color(0xFF059669) else Color(0xFF0077B6),
-                            modifier = Modifier.fillMaxWidth(),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                            testTag = "detail_party_sync_button"
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Link,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = when (customer.sharedLinkStatus) {
-                                    "LINKED" -> if (strings.isBn) "২-ওয়ে সিঙ্ক ও লাইভ লিংক (যুক্ত)" else "Live Link & 2-Way Sync (Linked)"
-                                    else -> if (strings.isBn) "লাইভ লিংক শেয়ার / ২-ওয়ে সিঙ্ক" else "Live Link / 2-Way Sync"
-                                },
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.Bold
-                            )
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(42.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(syncTint.copy(alpha = 0.14f))
+                                    .border(1.dp, syncTint.copy(alpha = 0.36f), RoundedCornerShape(14.dp))
+                                    .clickable { onOpenPartySync() }
+                                    .padding(horizontal = 8.dp)
+                                    .testTag("detail_party_sync_button"),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Link,
+                                    contentDescription = null,
+                                    tint = syncTint,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(
+                                    text = when (customer.sharedLinkStatus) {
+                                        "LINKED" -> if (strings.isBn) "২-ওয়ে ✓" else "2-Way ✓"
+                                        else -> if (strings.isBn) "২-ওয়ে" else "2-Way"
+                                    },
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = syncTint,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
                 }
@@ -859,6 +923,7 @@ fun CustomerDetailScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .height(IntrinsicSize.Max)
                     .padding(12.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
@@ -866,7 +931,10 @@ fun CustomerDetailScreen(
                     onClick = onAddDebit,
                     accentColor = TallyRubyRed,
                     secondaryColor = Color(0xFFB71C1C),
-                    modifier = Modifier.weight(1f),
+                    contentColor = Color.White,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
                     testTag = "detail_add_debit_button"
                 ) {
                     Icon(
@@ -878,7 +946,9 @@ fun CustomerDetailScreen(
                     Text(
                         text = strings.debitTitle,
                         style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.Bold
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
 
@@ -886,7 +956,10 @@ fun CustomerDetailScreen(
                     onClick = onAddCredit,
                     accentColor = TallyEmeraldGreen,
                     secondaryColor = Color(0xFF059669),
-                    modifier = Modifier.weight(1f),
+                    contentColor = Color.White,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
                     testTag = "detail_add_credit_button"
                 ) {
                     Icon(
@@ -898,7 +971,9 @@ fun CustomerDetailScreen(
                     Text(
                         text = strings.creditTitle,
                         style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.Bold
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -1121,6 +1196,7 @@ fun TransactionHistoryScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun TransactionItemGlassCard(
     transaction: TransactionEntity,
@@ -1308,26 +1384,65 @@ fun TransactionItemGlassCard(
                 }
             }
 
+            if (transaction.note.isNotBlank()) {
+                Text(
+                    text = transaction.note,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.88f)
+                )
+            }
+
+            // Single unified compact footer row (no empty gap when category is blank)
+            val localizedCategory = remember(transaction.category, strings.isBn) {
+                LocalizationProvider.localizeCategory(transaction.category, strings.isBn)
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.weight(1f)
+                FlowRow(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    if (transaction.category.isNotBlank()) {
+                    if (transaction.syncStatus != "LOCAL") {
+                        val (badgeLabel, badgeColor) = when (transaction.syncStatus) {
+                            "CONFIRMED" -> (if (strings.isBn) "✓ কনফার্মড" else "✓ Confirmed") to TallyEmeraldGreen
+                            "DISPUTED" -> (if (strings.isBn) "! আপত্তি" else "! Disputed") to TallyRubyRed
+                            else -> (if (strings.isBn) "অপেক্ষমান" else "Pending") to TallyGoldAccent
+                        }
                         Box(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(if (useDarkGlass) Color(0xFF334155) else Color(0xFFE2E8F0))
-                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                                .align(Alignment.CenterVertically)
+                                .clip(RoundedCornerShape(50))
+                                .background(badgeColor.copy(alpha = 0.14f))
+                                .border(0.8.dp, badgeColor.copy(alpha = 0.45f), RoundedCornerShape(50))
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
                         ) {
                             Text(
-                                text = transaction.category,
-                                style = MaterialTheme.typography.bodyMedium,
+                                text = badgeLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = badgeColor,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1
+                            )
+                        }
+                    }
+
+                    if (localizedCategory.isNotBlank()) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.CenterVertically)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (useDarkGlass) Color(0xFF334155) else Color(0xFFE2E8F0))
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                        ) {
+                            Text(
+                                text = localizedCategory,
+                                style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurface,
                                 fontWeight = FontWeight.Medium,
                                 maxLines = 1,
@@ -1340,7 +1455,8 @@ fun TransactionItemGlassCard(
                         IconButton(
                             onClick = { onViewReceipt(transaction.receiptUri) },
                             modifier = Modifier
-                                .size(48.dp)
+                                .align(Alignment.CenterVertically)
+                                .size(34.dp)
                                 .clip(CircleShape)
                                 .background(TallyEmeraldGreen.copy(alpha = 0.2f))
                                 .border(1.dp, TallyEmeraldGreen.copy(alpha = 0.6f), CircleShape)
@@ -1350,7 +1466,7 @@ fun TransactionItemGlassCard(
                                 imageVector = Icons.Default.Receipt,
                                 contentDescription = strings.receiptAttachedBadge,
                                 tint = TallyEmeraldGreen,
-                                modifier = Modifier.size(18.dp)
+                                modifier = Modifier.size(16.dp)
                             )
                         }
                     }
@@ -1358,7 +1474,7 @@ fun TransactionItemGlassCard(
 
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
                     IconButton(
                         onClick = {
@@ -1381,113 +1497,89 @@ fun TransactionItemGlassCard(
                             )
                         },
                         modifier = Modifier
-                            .size(48.dp)
+                            .size(36.dp)
                             .testTag("share_transaction_button_${transaction.id}")
                     ) {
                         Icon(
                             imageVector = Icons.Default.Share,
                             contentDescription = if (strings.isBn) "হোয়াটসঅ্যাপে শেয়ার করুন" else "Share on WhatsApp",
                             tint = Color(0xFF16A34A),
-                            modifier = Modifier.size(20.dp)
+                            modifier = Modifier.size(18.dp)
                         )
                     }
 
-                    if (onEdit != null) {
+                    if (!transaction.addedByRemote) {
+                        if (onEdit != null) {
+                            IconButton(
+                                onClick = onEdit,
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .testTag("edit_transaction_button_${transaction.id}")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Edit,
+                                    contentDescription = if (strings.isBn) "এডিট করুন" else "Edit",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+
                         IconButton(
-                            onClick = onEdit,
+                            onClick = onDelete,
                             modifier = Modifier
-                                .size(48.dp)
-                                .testTag("edit_transaction_button_${transaction.id}")
+                                .size(36.dp)
+                                .testTag("delete_transaction_button_${transaction.id}")
                         ) {
                             Icon(
-                                imageVector = Icons.Default.Edit,
-                                contentDescription = if (strings.isBn) "এডিট করুন" else "Edit",
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(20.dp)
+                                imageVector = Icons.Default.DeleteOutline,
+                                contentDescription = strings.deleteButton,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp)
                             )
                         }
                     }
-
-                    IconButton(
-                        onClick = onDelete,
-                        modifier = Modifier
-                            .size(48.dp)
-                            .testTag("delete_transaction_button_${transaction.id}")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.DeleteOutline,
-                            contentDescription = strings.deleteButton,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
                 }
             }
 
-            if (transaction.note.isNotBlank()) {
-                Text(
-                    text = transaction.note,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.88f)
-                )
-            }
-
-            if (transaction.syncStatus != "LOCAL") {
-                val (badgeLabel, badgeColor) = when (transaction.syncStatus) {
-                    "CONFIRMED" -> (if (strings.isBn) "✓ দুই পক্ষ কনফার্ম করেছে" else "✓ Confirmed") to TallyEmeraldGreen
-                    "DISPUTED" -> (if (strings.isBn) "! আপত্তি জানানো হয়েছে" else "! Disputed") to TallyRubyRed
-                    else -> (if (strings.isBn) "অপেক্ষমান কনফার্মেশন" else "Pending Confirmation") to TallyGoldAccent
-                }
+            if (transaction.syncStatus == "PENDING" && transaction.addedByRemote && onConfirmTransaction != null) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(50))
-                            .background(badgeColor.copy(alpha = 0.14f))
-                            .border(0.8.dp, badgeColor.copy(alpha = 0.45f), RoundedCornerShape(50))
-                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                    SpringyLiquidButton(
+                        onClick = { onConfirmTransaction(true) },
+                        accentColor = TallyEmeraldGreen,
+                        secondaryColor = Color(0xFF059669),
+                        contentColor = Color.White,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.weight(1f)
                     ) {
+                        Icon(imageVector = Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
                         Text(
-                            text = badgeLabel,
+                            text = if (strings.isBn) "কনফার্ম" else "Confirm",
                             style = MaterialTheme.typography.labelMedium,
-                            color = badgeColor,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1
                         )
                     }
-                    if (transaction.syncStatus == "PENDING" && transaction.addedByRemote && onConfirmTransaction != null) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            SpringyLiquidButton(
-                                onClick = { onConfirmTransaction(true) },
-                                accentColor = TallyEmeraldGreen,
-                                secondaryColor = Color(0xFF059669),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
-                            ) {
-                                Icon(imageVector = Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(14.dp))
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(
-                                    text = if (strings.isBn) "কনফার্ম" else "Confirm",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                            SpringyLiquidButton(
-                                onClick = { onConfirmTransaction(false) },
-                                accentColor = TallyRubyRed,
-                                secondaryColor = Color(0xFFB71C1C),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
-                            ) {
-                                Icon(imageVector = Icons.Default.Close, contentDescription = null, modifier = Modifier.size(14.dp))
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(
-                                    text = if (strings.isBn) "আপত্তি" else "Dispute",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                        }
+                    SpringyLiquidButton(
+                        onClick = { onConfirmTransaction(false) },
+                        accentColor = TallyRubyRed,
+                        secondaryColor = Color(0xFFB71C1C),
+                        contentColor = Color.White,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(imageVector = Icons.Default.Close, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = if (strings.isBn) "আপত্তি" else "Dispute",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1
+                        )
                     }
                 }
             }

@@ -95,7 +95,7 @@ object LocalizationProvider {
                 isBn = true,
                 isIndividual = isInd,
                 appTitle = "TK Pro",
-                appSubtitle = if (isInd) "ব্যক্তিগত ও ব্যবসায়িক লেনদেন খাতা" else "ডিজিটাল হিসাব ও বাকি খাতা",
+                appSubtitle = if (isInd) "ব্যক্তিগত ও সবার লেনদেনের হিসাব" else "ডিজিটাল ব্যবসা ও বাকি খাতা",
                 tabDashboard = "খাতা",
                 tabHistory = "ইতিহাস",
                 tabSettings = "সেটিংস",
@@ -105,36 +105,36 @@ object LocalizationProvider {
                 receivableBadge = "পাবেন",
                 payableBadge = "দেবেন",
                 settledBadge = "পরিশোধিত",
-                debitTitle = "টাকা পাব / দিয়েছি",
-                debitShort = "দিয়েছি / পাব",
-                creditTitle = "টাকা দেব / পেয়েছি",
-                creditShort = "পেয়েছি / দেব",
+                debitTitle = if (isInd) "দিয়েছি" else "বাকি দিলাম",
+                debitShort = if (isInd) "দিয়েছি" else "বাকি",
+                creditTitle = if (isInd) "পেয়েছি" else "জমা পেলাম",
+                creditShort = if (isInd) "পেয়েছি" else "জমা",
                 addCustomer = if (isInd) "নতুন ব্যক্তি / প্রতিষ্ঠান" else "নতুন কাস্টমার / পার্টি",
                 importContact = "ফোন কন্টাক্ট থেকে নিন",
                 customerNameLabel = if (isInd) "ব্যক্তি বা প্রতিষ্ঠানের নাম" else "কাস্টমার বা পার্টির নাম",
                 phoneNumberLabel = "মোবাইল নম্বর",
                 addressLabel = "ঠিকানা বা নোট (ঐচ্ছিক)",
-                partyTypeCustomer = if (isInd) "ব্যক্তি" else "কাস্টমার",
-                partyTypeSupplier = if (isInd) "ব্যবসা / শপ" else "সাপ্লায়ার",
+                partyTypeCustomer = if (isInd) "ব্যক্তি / বন্ধু" else "কাস্টমার",
+                partyTypeSupplier = if (isInd) "দোকান / ব্যবসা" else "সাপ্লায়ার",
                 searchPlaceholder = "নাম বা মোবাইল নম্বর দিয়ে খুঁজুন...",
                 filterAll = if (isInd) "সব হিসাব" else "সব পার্টি",
-                filterReceivable = "পাবেন (বাকি)",
-                filterPayable = "দেবেন",
-                filterSupplier = if (isInd) "ব্যবসা / শপ" else "সাপ্লায়ার",
+                filterReceivable = if (isInd) "পাব" else "পাবেন (বাকি)",
+                filterPayable = if (isInd) "দেব" else "দেবেন",
+                filterSupplier = if (isInd) "দোকান / ব্যবসা" else "সাপ্লায়ার",
                 addEntryButton = "নতুন হিসাব এন্ট্রি",
                 amountLabel = "টাকার পরিমাণ",
                 categoryLabel = "খাত / ক্যাটাগরি নির্বাচন করুন",
                 paymentMethodLabel = "পেমেন্ট মাধ্যম",
-                noteLabel = "বিবরণ বা পণ্যের তালিকা লিখুন",
-                attachReceiptLabel = "ভাউচার বা রশিদের ছবি যুক্ত করুন",
+                noteLabel = if (isInd) "বিবরণ বা নোট লিখুন (ঐচ্ছিক)" else "বিবরণ বা পণ্যের তালিকা লিখুন",
+                attachReceiptLabel = if (isInd) "রশিদ বা ছবি যুক্ত করুন (ঐচ্ছিক)" else "ভাউচার বা রশিদের ছবি যুক্ত করুন",
                 cameraReceiptButton = "ক্যামেরায় ছবি তুলুন",
                 galleryReceiptButton = "গ্যালারি থেকে নিন",
                 saveButton = "হিসাব সেভ করুন",
                 cancelButton = "বাতিল",
                 deleteButton = "মুছে ফেলুন",
                 callDirect = "কল করুন",
-                smsReminder = "তাগাদা মেসেজ",
-                smsTemplateSheetTitle = "মেসেজ ও রিমাইন্ডার",
+                smsReminder = if (isInd) "মেসেজ" else "তাগাদা মেসেজ",
+                smsTemplateSheetTitle = if (isInd) "হিসাবের মেসেজ" else "মেসেজ ও রিমাইন্ডার",
                 sendSmsAction = "মেসেজ অ্যাপে পাঠান",
                 copySmsAction = "টেক্সট কপি করুন",
                 settingsTitle = if (isInd) "প্রোফাইল ও অ্যাপ সেটিংস" else "ব্যবসা ও অ্যাপ সেটিংস",
@@ -161,12 +161,16 @@ object LocalizationProvider {
                     "নতুন কাস্টমার যোগ করতে নিচের '+' বাটনে চাপুন অথবা ফোন কন্টাক্ট থেকে ইমপোর্ট করুন।"
                 },
                 noTransactionsEmptyTitle = "এখনো কোনো লেনদেন নেই",
-                noTransactionsEmptyDesc = "'টাকা পাব / দিয়েছি' অথবা 'টাকা দেব / পেয়েছি' বাটনে চেপে প্রথম হিসাব লিখুন।",
+                noTransactionsEmptyDesc = if (isInd) {
+                    "'দিয়েছি' অথবা 'পেয়েছি' বাটনে চেপে প্রথম হিসাব লিখুন।"
+                } else {
+                    "'বাকি দিলাম' অথবা 'জমা পেলাম' বাটনে চেপে প্রথম হিসাব লিখুন।"
+                },
                 quickNewEntry = "দ্রুত হিসাব যোগ",
                 selectCustomerLabel = if (isInd) "ব্যক্তি বা প্রতিষ্ঠান নির্বাচন করুন" else "কাস্টমার নির্বাচন করুন",
                 dateTimeLabel = "সময় ও তারিখ",
-                receiptAttachedBadge = "রশিদ যুক্ত আছে",
-                viewReceiptTitle = "ভাউচার / রশিদের ছবি",
+                receiptAttachedBadge = if (isInd) "ছবি / রশিদ যুক্ত" else "রশিদ যুক্ত আছে",
+                viewReceiptTitle = if (isInd) "সংযুক্ত রশিদ / ছবি" else "ভাউচার / রশিদের ছবি",
                 closeButton = "বন্ধ করুন",
                 balanceAfterTxLabel = "হিসাব শেষে দেনা/পাওনা"
             )
@@ -175,7 +179,7 @@ object LocalizationProvider {
                 isBn = false,
                 isIndividual = isInd,
                 appTitle = "TK Pro",
-                appSubtitle = if (isInd) "Personal & Party Ledger" else "Digital Ledger & Business Khata",
+                appSubtitle = if (isInd) "Personal & Shared Money Tracker" else "Digital Business Ledger",
                 tabDashboard = "Ledger",
                 tabHistory = "History",
                 tabSettings = "Settings",
@@ -185,9 +189,9 @@ object LocalizationProvider {
                 receivableBadge = "Receivable",
                 payableBadge = "Payable",
                 settledBadge = "Settled",
-                debitTitle = "You Gave (Debit)",
+                debitTitle = "You Gave",
                 debitShort = "You Gave",
-                creditTitle = "You Got (Credit)",
+                creditTitle = "You Got",
                 creditShort = "You Got",
                 addCustomer = if (isInd) "Add Person / Business" else "Add Customer / Party",
                 importContact = "Pick from Contacts",
@@ -195,26 +199,26 @@ object LocalizationProvider {
                 phoneNumberLabel = "Mobile Number",
                 addressLabel = "Address or Note (Optional)",
                 partyTypeCustomer = if (isInd) "Person" else "Customer",
-                partyTypeSupplier = if (isInd) "Business / Shop" else "Supplier",
+                partyTypeSupplier = if (isInd) "Shop / Business" else "Supplier",
                 searchPlaceholder = "Search by name or phone...",
                 filterAll = if (isInd) "All Accounts" else "All Parties",
-                filterReceivable = "Receivable",
-                filterPayable = "Payable",
-                filterSupplier = if (isInd) "Businesses" else "Suppliers",
+                filterReceivable = if (isInd) "To Receive" else "Receivable",
+                filterPayable = if (isInd) "To Pay" else "Payable",
+                filterSupplier = if (isInd) "Shops" else "Suppliers",
                 addEntryButton = "Add Ledger Entry",
                 amountLabel = "Amount",
                 categoryLabel = "Select Category",
                 paymentMethodLabel = "Payment Method",
-                noteLabel = "Notes or Item Details",
-                attachReceiptLabel = "Attach Receipt / Voucher Photo",
+                noteLabel = if (isInd) "Add a note (optional)" else "Notes or Item Details",
+                attachReceiptLabel = if (isInd) "Attach Photo or Receipt" else "Attach Receipt / Voucher Photo",
                 cameraReceiptButton = "Take Camera Photo",
                 galleryReceiptButton = "Pick from Gallery",
                 saveButton = "Save Entry",
                 cancelButton = "Cancel",
                 deleteButton = "Delete",
                 callDirect = "Direct Call",
-                smsReminder = "Send Message",
-                smsTemplateSheetTitle = "Messages & Reminders",
+                smsReminder = if (isInd) "Message" else "Send Message",
+                smsTemplateSheetTitle = if (isInd) "Account Messages" else "Messages & Reminders",
                 sendSmsAction = "Open in SMS App",
                 copySmsAction = "Copy Message",
                 settingsTitle = if (isInd) "Profile & App Settings" else "Business & App Settings",
@@ -241,12 +245,12 @@ object LocalizationProvider {
                     "Tap '+' below to add a customer or import directly from your phone contacts."
                 },
                 noTransactionsEmptyTitle = "No Transactions Recorded",
-                noTransactionsEmptyDesc = "Tap 'You Gave (Debit)' or 'You Got (Credit)' to record your first entry.",
+                noTransactionsEmptyDesc = "Tap 'You Gave' or 'You Got' to record your first entry.",
                 quickNewEntry = "Quick Ledger Entry",
                 selectCustomerLabel = if (isInd) "Select Person or Business" else "Select Customer",
                 dateTimeLabel = "Timestamp",
-                receiptAttachedBadge = "Receipt Attached",
-                viewReceiptTitle = "Attached Receipt / Voucher",
+                receiptAttachedBadge = if (isInd) "Photo Attached" else "Receipt Attached",
+                viewReceiptTitle = if (isInd) "Attached Photo / Receipt" else "Attached Receipt / Voucher",
                 closeButton = "Close",
                 balanceAfterTxLabel = "Balance after entry"
             )
@@ -349,6 +353,80 @@ object LocalizationProvider {
         }
     }
 
+    fun formatPhoneDisplay(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        val bnDigits = "০১২৩৪৫৬৭৮৯"
+        val asciiDigits = buildString {
+            for (ch in trimmed) {
+                val bnIdx = bnDigits.indexOf(ch)
+                if (bnIdx >= 0) {
+                    append(('0' + bnIdx))
+                } else if (ch in '0'..'9') {
+                    append(ch)
+                }
+            }
+        }
+        val normalized = when {
+            asciiDigits.startsWith("008801") && asciiDigits.length == 15 -> asciiDigits.substring(2)
+            asciiDigits.startsWith("8801") && asciiDigits.length == 13 -> asciiDigits
+            asciiDigits.startsWith("01") && asciiDigits.length == 11 -> "880" + asciiDigits.substring(1)
+            asciiDigits.length == 10 && asciiDigits[0] == '1' && asciiDigits[1] in '3'..'9' -> "880$asciiDigits"
+            else -> ""
+        }
+        return if (normalized.length == 13 && normalized.startsWith("8801")) {
+            "+880 ${normalized.substring(3, 7)}-${normalized.substring(7)}"
+        } else {
+            trimmed
+        }
+    }
+
+    fun defaultSuggestedCategories(isBn: Boolean, isIndividual: Boolean): List<String> {
+        return when {
+            isIndividual && isBn -> listOf("ধার", "পরিশোধ", "ফেরত", "বাকি", "অগ্রিম", "খরচ", "ভাড়া / বিল", "অন্যান্য")
+            isIndividual && !isBn -> listOf("Loan", "Repayment", "Return", "Due", "Advance", "Expense", "Rent / Bills", "Other")
+            !isIndividual && isBn -> listOf("বাকি", "পরিশোধ", "ফেরত", "ধার", "অগ্রিম", "পাইকারি", "বেতন", "পরিবহন")
+            else -> listOf("Due", "Repayment", "Return", "Loan", "Advance", "Wholesale", "Salary", "Transport")
+        }
+    }
+
+    fun localizeCategory(raw: String, isBn: Boolean): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        return when (trimmed.lowercase(Locale.ROOT)) {
+            "ধার", "ব্যক্তিগত ধার", "loan", "personal loan" -> if (isBn) "ধার" else "Loan"
+            "পরিশোধ", "বকেয়া আদায়", "বকেয়া আদায়", "বাকি পরিশোধ", "repayment", "due payment" -> if (isBn) "পরিশোধ" else "Repayment"
+            "ফেরত", "return", "refund", "return / refund" -> if (isBn) "ফেরত" else "Return"
+            "বাকি", "বাকিতে বিক্রি", "due", "credit sale" -> if (isBn) "বাকি" else "Due"
+            "অগ্রিম", "advance", "cash advance" -> if (isBn) "অগ্রিম" else "Advance"
+            "খরচ", "দৈনন্দিন খরচ", "expense", "daily expense" -> if (isBn) "খরচ" else "Expense"
+            "ভাড়া / বিল", "ভাড়া / বিল", "বাসা ভাড়া / বিল", "বাসা ভাড়া / বিল", "rent / bills", "rent & bills" -> if (isBn) "ভাড়া / বিল" else "Rent / Bills"
+            "শেয়ার খরচ", "শেয়ার খরচ", "shared split" -> if (isBn) "শেয়ার খরচ" else "Shared Split"
+            "দোকানের হিসাব", "shop purchase" -> if (isBn) "দোকানের হিসাব" else "Shop Purchase"
+            "পাইকারি", "wholesale" -> if (isBn) "পাইকারি" else "Wholesale"
+            "বেতন", "salary" -> if (isBn) "বেতন" else "Salary"
+            "পরিবহন", "transport" -> if (isBn) "পরিবহন" else "Transport"
+            "অন্যান্য", "other" -> if (isBn) "অন্যান্য" else "Other"
+            else -> trimmed
+        }
+    }
+
+    fun mergeCategories(customCategories: List<String>, isBn: Boolean, isIndividual: Boolean): List<String> {
+        val seen = linkedSetOf<String>()
+        val result = mutableListOf<String>()
+        fun addUnique(candidate: String) {
+            val localized = localizeCategory(candidate, isBn)
+            if (localized.isBlank()) return
+            val key = localized.lowercase(Locale.ROOT)
+            if (seen.add(key)) {
+                result.add(localized)
+            }
+        }
+        defaultSuggestedCategories(isBn, isIndividual).forEach(::addUnique)
+        customCategories.forEach(::addUnique)
+        return result
+    }
+
     fun generateBengaliSmsTemplates(
         customerName: String,
         balanceAmount: Double,
@@ -358,14 +436,10 @@ object LocalizationProvider {
         isCreditMode: Boolean = balanceAmount <= -MoneyMath.BALANCE_EPSILON,
         lastTxAmount: Double? = null,
         isBn: Boolean = true,
-        lastTxType: String? = null
+        lastTxType: String? = null,
+        isIndividual: Boolean = false
     ): List<Pair<String, String>> {
-        val bnShopAt = if (businessName.isNotBlank()) "‘$businessName’" else "আমাদের হিসাবে"
-        val bnShopFrom = if (businessName.isNotBlank()) "‘$businessName’-এর পক্ষ থেকে" else "আমাদের পক্ষ থেকে"
-        val enShopAt = if (businessName.isNotBlank()) "at $businessName" else "with us"
-        val enShopFrom = if (businessName.isNotBlank()) "from $businessName" else "from us"
-        val enShopRecords = if (businessName.isNotBlank()) "$businessName records" else "our records"
-
+        val cleanSender = businessName.trim()
         val contactSuffix = if (ownerPhone.isNotBlank()) {
             if (isBn) "\nযোগাযোগ: ${toBengaliDigits(ownerPhone)}" else "\nContact: $ownerPhone"
         } else {
@@ -376,16 +450,118 @@ object LocalizationProvider {
         } else {
             formatIndianNumber(balanceAmount)
         }
-
         val expectedType = if (isCreditMode) "CREDIT" else "DEBIT"
         val matchingTxAmount = lastTxAmount
             ?.takeIf { it > 0.0 && (lastTxType == null || lastTxType.equals(expectedType, ignoreCase = true)) }
             ?.let { amt ->
                 if (isBn) toBengaliDigits(formatIndianNumber(amt)) else formatIndianNumber(amt)
             }
-
         val isReceivable = balanceAmount >= MoneyMath.BALANCE_EPSILON
         val isPayable = balanceAmount <= -MoneyMath.BALANCE_EPSILON
+
+        if (isIndividual) {
+            val fromLabelBn = if (cleanSender.isNotEmpty()) " — $cleanSender" else ""
+            val fromLabelEn = if (cleanSender.isNotEmpty()) " — $cleanSender" else ""
+            return if (!isCreditMode) {
+                if (isBn) {
+                    val friendly = when {
+                        isReceivable ->
+                            "আসসালামু আলাইকুম $customerName,\nআমাদের হিসাব অনুযায়ী আপনার কাছে আমার $currencySymbol $cleanBalance পাওনা রয়েছে। আপনার সুবিধামতো সময়ে দিলে ভালো হয়। ধন্যবাদ!$fromLabelBn$contactSuffix"
+                        isPayable ->
+                            "আসসালামু আলাইকুম $customerName,\nআমাদের হিসাব অনুযায়ী উল্টো আমার কাছেই আপনার $currencySymbol $cleanBalance জমা/পাওনা রয়েছে। প্রয়োজনমতো সমন্বয় করে নেব।$fromLabelBn$contactSuffix"
+                        else ->
+                            "আসসালামু আলাইকুম $customerName,\nআমাদের সব হিসাব এখন সমান/পরিশোধিত ($currencySymbol ০)। ধন্যবাদ!$fromLabelBn$contactSuffix"
+                    }
+                    val update = if (matchingTxAmount != null) {
+                        "প্রিয় $customerName,\nআমাদের shared হিসাবে নতুন $currencySymbol $matchingTxAmount (দিয়েছি) যুক্ত হয়েছে। বর্তমান অবস্থা: ${if (isReceivable) "পাওনা $currencySymbol $cleanBalance" else if (isPayable) "আপনার পাওনা $currencySymbol $cleanBalance" else "পরিশোধিত"}।$fromLabelBn$contactSuffix"
+                    } else {
+                        "প্রিয় $customerName,\nআমাদের হিসাবটা হালনাগাদ করা হয়েছে। বর্তমান ব্যালেন্স: $currencySymbol $cleanBalance।$fromLabelBn$contactSuffix"
+                    }
+                    val summary = "হাই $customerName,\nআমাদের সর্বশেষ হিসাবের সারসংক্ষেপ: ${when {
+                        isReceivable -> "আমার পাওনা $currencySymbol $cleanBalance"
+                        isPayable -> "আপনার পাওনা $currencySymbol $cleanBalance"
+                        else -> "সব হিসাব পরিশোধিত ($currencySymbol ০)"
+                    }}।$fromLabelBn$contactSuffix"
+                    listOf(
+                        (if (isReceivable) "সৌজন্যমূলক মেসেজ" else if (isPayable) "জমার তথ্য" else "হিসাব সমান") to friendly,
+                        "নতুন এন্ট্রি আপডেট" to update,
+                        "হিসাবের সারসংক্ষেপ" to summary
+                    )
+                } else {
+                    val friendly = when {
+                        isReceivable ->
+                            "Hi $customerName,\nJust a quick note from our shared tracker — the current balance you owe me is $currencySymbol $cleanBalance. No rush, whenever it's convenient. Thanks!$fromLabelEn$contactSuffix"
+                        isPayable ->
+                            "Hi $customerName,\nJust checking in — I currently owe you $currencySymbol $cleanBalance in our shared tracker. Let me know anytime you want to settle up.$fromLabelEn$contactSuffix"
+                        else ->
+                            "Hi $customerName,\nEverything in our shared tracker is all settled up ($currencySymbol 0). Thanks!$fromLabelEn$contactSuffix"
+                    }
+                    val update = if (matchingTxAmount != null) {
+                        "Hi $customerName,\nI added a new entry of $currencySymbol $matchingTxAmount to our shared tracker. Current balance: ${if (isReceivable) "you owe $currencySymbol $cleanBalance" else if (isPayable) "I owe $currencySymbol $cleanBalance" else "settled"}.$fromLabelEn$contactSuffix"
+                    } else {
+                        "Hi $customerName,\nOur shared tracker has been updated. Current balance: $currencySymbol $cleanBalance.$fromLabelEn$contactSuffix"
+                    }
+                    val summary = "Hi $customerName,\nQuick summary of our shared tracker: ${when {
+                        isReceivable -> "Balance due to me is $currencySymbol $cleanBalance"
+                        isPayable -> "Balance due to you is $currencySymbol $cleanBalance"
+                        else -> "All settled ($currencySymbol 0)"
+                    }}.$fromLabelEn$contactSuffix"
+                    listOf(
+                        (if (isReceivable) "Friendly Note" else if (isPayable) "Balance Info" else "All Settled") to friendly,
+                        "New Entry Update" to update,
+                        "Quick Summary" to summary
+                    )
+                }
+            } else {
+                if (isBn) {
+                    val gotMsg = if (matchingTxAmount != null) {
+                        "প্রিয় $customerName,\nআপনার কাছ থেকে $currencySymbol $matchingTxAmount পেয়েছি। অনেক ধন্যবাদ! ${when {
+                            isReceivable -> "এখন বাকি পাওনা: $currencySymbol $cleanBalance।"
+                            isPayable -> "এখন আমার কাছে আপনার জমা: $currencySymbol $cleanBalance।"
+                            else -> "আমাদের হিসাব সম্পূর্ণ পরিশোধিত!"
+                        }}$fromLabelBn$contactSuffix"
+                    } else {
+                        "প্রিয় $customerName,\nআমাদের জমার হিসাব হালনাগাদ করা হয়েছে। বর্তমান অবস্থা: $currencySymbol $cleanBalance।$fromLabelBn$contactSuffix"
+                    }
+                    val statusMsg = when {
+                        isPayable -> "প্রিয় $customerName,\nবর্তমানে আমার কাছে আপনার $currencySymbol $cleanBalance রয়েছে। সুবিধামতো সমন্বয় বা পরিশোধ করে দেব।$fromLabelBn$contactSuffix"
+                        isReceivable -> "প্রিয় $customerName,\nসর্বশেষ পাওয়ার পর এখনও $currencySymbol $cleanBalance বাকি আছে। ধন্যবাদ!$fromLabelBn$contactSuffix"
+                        else -> "প্রিয় $customerName,\nসব টাকা সমন্বয় হয়ে হিসাব পরিশোধিত ($currencySymbol ০)। ধন্যবাদ!$fromLabelBn$contactSuffix"
+                    }
+                    listOf(
+                        "প্রাপ্তি নিশ্চিতকরণ" to gotMsg,
+                        "বর্তমান অবস্থা" to statusMsg,
+                        "হিসাবের সারসংক্ষেপ" to "প্রিয় $customerName,\nআমাদের সর্বশেষ হিসাব: $currencySymbol $cleanBalance (${if (isReceivable) "পাওনা" else if (isPayable) "দেনা" else "পরিশোধিত"})।$fromLabelBn$contactSuffix"
+                    )
+                } else {
+                    val gotMsg = if (matchingTxAmount != null) {
+                        "Hi $customerName,\nGot $currencySymbol $matchingTxAmount from you — thanks! ${when {
+                            isReceivable -> "Remaining balance: $currencySymbol $cleanBalance."
+                            isPayable -> "I now hold $currencySymbol $cleanBalance in your favor."
+                            else -> "We're completely settled up!"
+                        }}$fromLabelEn$contactSuffix"
+                    } else {
+                        "Hi $customerName,\nOur shared tracker has been updated with your payment. Current balance: $currencySymbol $cleanBalance.$fromLabelEn$contactSuffix"
+                    }
+                    val statusMsg = when {
+                        isPayable -> "Hi $customerName,\nI currently owe you $currencySymbol $cleanBalance in our shared tracker. I'll adjust or pay it back soon.$fromLabelEn$contactSuffix"
+                        isReceivable -> "Hi $customerName,\nAfter the latest update, $currencySymbol $cleanBalance remains. Thanks!$fromLabelEn$contactSuffix"
+                        else -> "Hi $customerName,\nAll settled up ($currencySymbol 0). Thanks!$fromLabelEn$contactSuffix"
+                    }
+                    listOf(
+                        "Payment Confirmed" to gotMsg,
+                        "Updated Status" to statusMsg,
+                        "Quick Summary" to "Hi $customerName,\nLatest shared balance: $currencySymbol $cleanBalance (${if (isReceivable) "to receive" else if (isPayable) "to pay" else "settled"}).$fromLabelEn$contactSuffix"
+                    )
+                }
+            }
+        }
+
+        val bnShopAt = if (cleanSender.isNotEmpty()) "‘$cleanSender’" else "আমাদের হিসাবে"
+        val bnShopFrom = if (cleanSender.isNotEmpty()) "‘$cleanSender’-এর পক্ষ থেকে" else "আমাদের পক্ষ থেকে"
+        val enShopAt = if (cleanSender.isNotEmpty()) "at $cleanSender" else "with us"
+        val enShopFrom = if (cleanSender.isNotEmpty()) "from $cleanSender" else "from us"
+        val enShopRecords = if (cleanSender.isNotEmpty()) "$cleanSender records" else "our records"
 
         val currentStatusText = when {
             isReceivable -> if (isBn) {

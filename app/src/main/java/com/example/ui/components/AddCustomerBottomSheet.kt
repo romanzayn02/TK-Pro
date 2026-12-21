@@ -43,6 +43,8 @@ import androidx.compose.material.icons.filled.ContactPhone
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -54,8 +56,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -71,7 +75,10 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import coil.compose.AsyncImage
+import com.example.data.CustomerWithBalance
 import com.example.data.MoneyMath
+import com.example.data.PartyLookupResult
+import com.example.data.PartySyncService
 import com.example.ui.AppStrings
 import com.example.ui.components.IntentHelpers.safeLaunch
 import com.example.ui.theme.TallyCyanRefraction
@@ -79,6 +86,7 @@ import com.example.ui.theme.TallyEmeraldGreen
 import com.example.ui.theme.TallyGoldAccent
 import com.example.ui.theme.TallyRubyRed
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -177,6 +185,11 @@ fun AddCustomerBottomSheet(
     strings: AppStrings,
     useDarkGlass: Boolean,
     currencySymbol: String,
+    initialPhone: String = "",
+    existingCustomers: List<CustomerWithBalance> = emptyList(),
+    isPartySyncSignedIn: Boolean = false,
+    onLookupPartyByPhone: (String, (PartyLookupResult) -> Unit) -> Unit = { _, cb -> cb(PartyLookupResult(false)) },
+    onOpenExistingCustomer: (Long) -> Unit = {},
     onSuppressAutoLock: () -> Unit = {},
     onDismiss: () -> Unit,
     onSaveCustomer: (
@@ -186,7 +199,8 @@ fun AddCustomerBottomSheet(
         address: String,
         openingDebit: Double,
         openingCredit: Double,
-        photoUri: String?
+        photoUri: String?,
+        sendLinkRequest: Boolean
     ) -> Unit,
     onPermissionMessage: (String) -> Unit
 ) {
@@ -195,14 +209,48 @@ fun AddCustomerBottomSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     var name by rememberSaveable { mutableStateOf("") }
-    var phone by rememberSaveable { mutableStateOf("") }
+    var phone by rememberSaveable(initialPhone) { mutableStateOf(initialPhone) }
     var partyType by rememberSaveable { mutableStateOf("CUSTOMER") }
     var address by rememberSaveable { mutableStateOf("") }
     var openingDebitText by rememberSaveable { mutableStateOf("") }
     var openingCreditText by rememberSaveable { mutableStateOf("") }
     var customerPhotoUri by rememberSaveable { mutableStateOf<String?>(null) }
     var showMoreCustomerOptions by rememberSaveable { mutableStateOf(false) }
+    var sendLinkRequest by rememberSaveable { mutableStateOf(true) }
+    var isLookingUp by remember { mutableStateOf(false) }
+    var lookupResult by remember { mutableStateOf<PartyLookupResult?>(null) }
     var errorMessage by rememberSaveable { mutableStateOf<String?>(null) }
+
+    val localDuplicate = remember(phone, existingCustomers) {
+        val norm = PartySyncService.normalizePhoneNumber(phone)
+        if (norm.length < 7) {
+            null
+        } else {
+            existingCustomers.firstOrNull { PartySyncService.normalizePhoneNumber(it.customer.phone) == norm }
+        }
+    }
+
+    LaunchedEffect(phone, isPartySyncSignedIn, localDuplicate) {
+        val norm = PartySyncService.normalizePhoneNumber(phone)
+        if (localDuplicate != null || !isPartySyncSignedIn || norm.length < 10) {
+            isLookingUp = false
+            lookupResult = null
+            return@LaunchedEffect
+        }
+        val queryPhone = phone
+        delay(450L)
+        isLookingUp = true
+        onLookupPartyByPhone(queryPhone) { res ->
+            if (phone == queryPhone) {
+                isLookingUp = false
+                lookupResult = res
+                if (res.exists && name.isBlank()) {
+                    val foundName = res.businessName.ifBlank { res.displayName }
+                    if (foundName.isNotBlank()) name = foundName
+                }
+            }
+        }
+    }
 
     val customerGalleryLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -488,6 +536,134 @@ fun AddCustomerBottomSheet(
                 )
             )
 
+            when {
+                localDuplicate != null -> {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(TallyGoldAccent.copy(alpha = 0.14f))
+                            .border(1.dp, TallyGoldAccent.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                            .testTag("duplicate_customer_phone_banner"),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (strings.isBn) {
+                                "আগে থেকেই খাতায় আছে: ${localDuplicate.customer.name}"
+                            } else {
+                                "Already in ledger: ${localDuplicate.customer.name}"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        TextButton(
+                            onClick = { onOpenExistingCustomer(localDuplicate.customer.id) }
+                        ) {
+                            Text(
+                                text = if (strings.isBn) "খুলুন" else "Open",
+                                color = TallyGoldAccent,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+                isLookingUp -> {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(TallyCyanRefraction.copy(alpha = 0.11f))
+                            .border(1.dp, TallyCyanRefraction.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            strokeWidth = 2.dp,
+                            color = TallyCyanRefraction
+                        )
+                        Text(
+                            text = if (strings.isBn) "TK Pro-তে খোঁজা হচ্ছে..." else "Checking TK Pro...",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium,
+                            color = TallyCyanRefraction
+                        )
+                    }
+                }
+                lookupResult?.isSelf == true -> {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(TallyCyanRefraction.copy(alpha = 0.11f))
+                            .border(1.dp, TallyCyanRefraction.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                    ) {
+                        Text(
+                            text = if (strings.isBn) {
+                                "এটি আপনার নিজের TK Pro নম্বর"
+                            } else {
+                                "This is your own TK Pro number"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium,
+                            color = TallyCyanRefraction
+                        )
+                    }
+                }
+                lookupResult?.exists == true -> {
+                    val foundName = lookupResult?.businessName?.ifBlank { lookupResult?.displayName.orEmpty() }.orEmpty()
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(TallyEmeraldGreen.copy(alpha = 0.12f))
+                            .border(1.dp, TallyEmeraldGreen.copy(alpha = 0.42f), RoundedCornerShape(14.dp))
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                            .testTag("found_tkpro_user_banner"),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = if (strings.isBn) {
+                                "✓ TK Pro-তে পাওয়া গেছে: $foundName"
+                            } else {
+                                "✓ Found on TK Pro: $foundName"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Bold,
+                            color = TallyEmeraldGreen
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.clickable { sendLinkRequest = !sendLinkRequest }
+                        ) {
+                            Checkbox(
+                                checked = sendLinkRequest,
+                                onCheckedChange = { sendLinkRequest = it },
+                                modifier = Modifier.size(32.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (strings.isBn) {
+                                    "২-ওয়ে সিঙ্ক রিকোয়েস্ট পাঠান"
+                                } else {
+                                    "Send 2-Way Sync Request"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
+            }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.End,
@@ -647,6 +823,10 @@ fun AddCustomerBottomSheet(
                 }
                 SpringyLiquidButton(
                     onClick = {
+                        if (localDuplicate != null) {
+                            onOpenExistingCustomer(localDuplicate.customer.id)
+                            return@SpringyLiquidButton
+                        }
                         val trimmedDebit = openingDebitText.trim()
                         val trimmedCredit = openingCreditText.trim()
                         val debitVal = if (trimmedDebit.isEmpty()) 0.0 else (MoneyMath.parsePositiveDecimalOrNull(trimmedDebit) ?: -1.0)
@@ -675,7 +855,16 @@ fun AddCustomerBottomSheet(
                                 }
                             }
                             else -> {
-                                onSaveCustomer(name, phone, partyType, address, debitVal, creditVal, customerPhotoUri)
+                                onSaveCustomer(
+                                    name,
+                                    phone,
+                                    partyType,
+                                    address,
+                                    debitVal,
+                                    creditVal,
+                                    customerPhotoUri,
+                                    lookupResult?.exists == true && sendLinkRequest
+                                )
                             }
                         }
                     },

@@ -109,7 +109,8 @@ fun SmsReminderBottomSheet(
         isCreditMode,
         lastTransactionAmount,
         lastTransactionType,
-        strings.isBn
+        strings.isBn,
+        strings.isIndividual
     ) {
         LocalizationProvider.generateBengaliSmsTemplates(
             customerName = customerName,
@@ -120,7 +121,8 @@ fun SmsReminderBottomSheet(
             isCreditMode = isCreditMode,
             lastTxAmount = lastTransactionAmount,
             isBn = strings.isBn,
-            lastTxType = lastTransactionType
+            lastTxType = lastTransactionType,
+            isIndividual = strings.isIndividual
         )
     }
     var selectedIdx by rememberSaveable(isCreditMode) { mutableIntStateOf(0) }
@@ -144,9 +146,17 @@ fun SmsReminderBottomSheet(
         ) {
             Text(
                 text = if (isCreditMode) {
-                    if (strings.isBn) "জমা ও পাওনা মেসেজ" else "Payment & Credit Messages"
+                    if (strings.isIndividual) {
+                        if (strings.isBn) "পেয়েছি / জমার মেসেজ" else "Received & Payment Messages"
+                    } else {
+                        if (strings.isBn) "জমা ও পাওনা মেসেজ" else "Payment & Credit Messages"
+                    }
                 } else {
-                    if (strings.isBn) "বকেয়া ও তাগাদা মেসেজ" else "Due & Debit Messages"
+                    if (strings.isIndividual) {
+                        if (strings.isBn) "দিয়েছি / পাওনা মেসেজ" else "Balance Messages"
+                    } else {
+                        if (strings.isBn) "বকেয়া ও তাগাদা মেসেজ" else "Due & Debit Messages"
+                    }
                 },
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.Bold
@@ -157,7 +167,11 @@ fun SmsReminderBottomSheet(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 LiquidFilterChip(
-                    label = if (strings.isBn) "বকেয়া / তাগাদা" else "Due / Debit",
+                    label = if (strings.isIndividual) {
+                        if (strings.isBn) "পাওনা / দিয়েছি" else "Lent / Due"
+                    } else {
+                        if (strings.isBn) "বকেয়া / তাগাদা" else "Due / Debit"
+                    },
                     selected = !isCreditMode,
                     onClick = { isCreditMode = false },
                     useDarkGlass = useDarkGlass,
@@ -173,7 +187,11 @@ fun SmsReminderBottomSheet(
                     testTag = "sms_mode_debit_chip"
                 )
                 LiquidFilterChip(
-                    label = if (strings.isBn) "জমা / পাওনা" else "Payment / Credit",
+                    label = if (strings.isIndividual) {
+                        if (strings.isBn) "পেয়েছি / জমা" else "Got / Paid"
+                    } else {
+                        if (strings.isBn) "জমা / পাওনা" else "Payment / Credit"
+                    },
                     selected = isCreditMode,
                     onClick = { isCreditMode = true },
                     useDarkGlass = useDarkGlass,

@@ -1697,7 +1697,7 @@ object GoogleDocsSyncService {
                     append(customerLines.toString())
                 }
             } else {
-                val subtitle = if (isInd) "Personal & Party Ledger" else "Digital Ledger & Khata"
+                val subtitle = if (isInd) "Personal & Shared Ledger" else "Digital Ledger & Khata"
                 append("   ${settings.businessName.ifBlank { "TK Pro" }} — $subtitle\n")
                 if (settings.ownerPhone.isNotBlank()) {
                     append("   Phone: ${settings.ownerPhone}\n")

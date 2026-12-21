@@ -21,10 +21,13 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -87,6 +90,7 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import coil.compose.AsyncImage
@@ -150,8 +154,16 @@ fun AddTransactionBottomSheet(
             editingTransaction?.amount?.let { MoneyMath.formatPlainAmountInput(it) } ?: ""
         )
     }
+    val mergedCategories = remember(categories, strings.isBn, strings.isIndividual) {
+        LocalizationProvider.mergeCategories(categories, strings.isBn, strings.isIndividual)
+    }
+
     var selectedCategory by rememberSaveable(editingTransaction?.id) {
-        mutableStateOf(editingTransaction?.category ?: "")
+        mutableStateOf(
+            editingTransaction?.category?.let { raw ->
+                if (raw.isBlank()) "" else LocalizationProvider.localizeCategory(raw, strings.isBn)
+            } ?: ""
+        )
     }
     var paymentMethod by rememberSaveable(editingTransaction?.id) {
         mutableStateOf(editingTransaction?.paymentMethod ?: "")
@@ -298,7 +310,9 @@ fun AddTransactionBottomSheet(
             }
 
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(IntrinsicSize.Max),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 val isDebit = txType == "DEBIT"
@@ -317,6 +331,7 @@ fun AddTransactionBottomSheet(
                     contentColor = if (isDebit) Color.White else TallyRubyRed,
                     modifier = Modifier
                         .weight(1f)
+                        .fillMaxHeight()
                         .then(
                             if (!isDebit) {
                                 Modifier.border(1.2.dp, TallyRubyRed.copy(alpha = 0.65f), RoundedCornerShape(16.dp))
@@ -336,7 +351,9 @@ fun AddTransactionBottomSheet(
                     Text(
                         text = strings.debitTitle,
                         style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.Bold
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
 
@@ -353,9 +370,10 @@ fun AddTransactionBottomSheet(
                     },
                     accentColor = if (isCredit) TallyEmeraldGreen else TallyEmeraldGreen.copy(alpha = 0.16f),
                     secondaryColor = if (isCredit) Color(0xFF059669) else TallyEmeraldGreen.copy(alpha = 0.16f),
-                    contentColor = if (isCredit) Color(0xFF0F172A) else TallyEmeraldGreen,
+                    contentColor = if (isCredit) Color.White else TallyEmeraldGreen,
                     modifier = Modifier
                         .weight(1f)
+                        .fillMaxHeight()
                         .then(
                             if (!isCredit) {
                                 Modifier.border(1.2.dp, TallyEmeraldGreen.copy(alpha = 0.65f), RoundedCornerShape(16.dp))
@@ -375,7 +393,9 @@ fun AddTransactionBottomSheet(
                     Text(
                         text = strings.creditTitle,
                         style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.Bold
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -446,6 +466,30 @@ fun AddTransactionBottomSheet(
                     unfocusedBorderColor = MaterialTheme.colorScheme.outline
                 )
             )
+
+            // 1-tap quick category strip (always visible without opening Tune menu)
+            LazyRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                items(
+                    items = mergedCategories,
+                    key = { "quick_cat_$it" }
+                ) { cat ->
+                    val isSelected = selectedCategory.equals(cat, ignoreCase = true) ||
+                        LocalizationProvider.localizeCategory(selectedCategory, strings.isBn).equals(cat, ignoreCase = true)
+                    LiquidFilterChip(
+                        label = cat,
+                        selected = isSelected,
+                        onClick = {
+                            selectedCategory = if (isSelected) "" else cat
+                        },
+                        useDarkGlass = useDarkGlass,
+                        accentColor = activeAccent,
+                        testTag = "quick_category_chip_$cat"
+                    )
+                }
+            }
 
             Row(
                 modifier = Modifier
@@ -844,14 +888,20 @@ fun AddTransactionBottomSheet(
                             }
                         }
 
-                        if (categories.isNotEmpty()) {
+                        val displayCategories = if (isManagingCategories) {
+                            categories
+                        } else {
+                            mergedCategories
+                        }
+                        if (displayCategories.isNotEmpty()) {
                             FlowRow(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                categories.forEach { cat ->
-                                    val isSelected = selectedCategory == cat
+                                displayCategories.forEach { cat ->
+                                    val isSelected = selectedCategory.equals(cat, ignoreCase = true) ||
+                                        LocalizationProvider.localizeCategory(selectedCategory, strings.isBn).equals(cat, ignoreCase = true)
                                     LiquidFilterChip(
                                         label = if (isManagingCategories) "$cat  ✕" else cat,
                                         selected = if (isManagingCategories) false else isSelected,
@@ -987,6 +1037,7 @@ fun AddTransactionBottomSheet(
                     "CREDIT" -> Color(0xFF059669)
                     else -> Color(0xFF0077B6)
                 },
+                contentColor = Color.White,
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(top = 4.dp, bottom = 14.dp),

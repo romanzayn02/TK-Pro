@@ -49,7 +49,9 @@ data class SharedLedgerDto(
     val inviteCode: String,
     val viewToken: String,
     val currencySymbol: String,
-    val updatedAt: Long
+    val updatedAt: Long,
+    val partyType: String = "CUSTOMER",
+    val partyAddress: String = ""
 )
 
 data class SharedTransactionDto(
@@ -71,7 +73,11 @@ data class SharedTransactionDto(
 data class PartyLookupResult(
     val exists: Boolean,
     val displayName: String = "",
-    val businessName: String = ""
+    val businessName: String = "",
+    val phone: String = "",
+    val alreadyLinkedLedgerId: String? = null,
+    val alreadyLinkedStatus: String? = null,
+    val isSelf: Boolean = false
 )
 
 data class ShareLedgerOutcome(
@@ -90,6 +96,11 @@ data class SyncPullOutcome(
     val ledgers: List<SharedLedgerDto>,
     val transactions: List<SharedTransactionDto>,
     val incomingRequests: List<SharedLedgerDto>
+)
+
+data class WebLoginCodeOutcome(
+    val code: String,
+    val expiresAt: Long
 )
 
 sealed interface PartyGoogleTokenResult {
@@ -114,6 +125,8 @@ object PartySyncService {
     private const val KEY_BUSINESS_NAME = "business_name"
     private const val KEY_CURRENCY_SYMBOL = "currency_symbol"
     private const val KEY_LAST_PULL_AT = "last_pull_at"
+    private const val KEY_LAST_PUSH_AT = "last_push_at"
+    private const val KEY_EXPLICIT_SIGN_OUT = "explicit_sign_out"
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
@@ -127,6 +140,9 @@ object PartySyncService {
     val baseUrl: String
         get() = BuildConfig.PARTY_SYNC_BASE_URL.trimEnd('/')
 
+    val webAppUrl: String
+        get() = "$baseUrl/"
+
     fun normalizePhoneNumber(raw: String): String {
         val ascii = MoneyMath.normalizeBengaliDigitsToAscii(raw)
         val digitsOnly = StringBuilder(ascii.length)
@@ -139,7 +155,26 @@ object PartySyncService {
         if (d.startsWith("01") && d.length == 11) {
             return "880${d.substring(1)}"
         }
+        if (d.length == 10 && d[0] == '1' && d[1] in '3'..'9') {
+            return "880$d"
+        }
         return d
+    }
+
+    fun matchesPhoneQuery(storedPhone: String, rawQuery: String): Boolean {
+        val storedRaw = MoneyMath.normalizeBengaliDigitsToAscii(storedPhone).filter { it in '0'..'9' }
+        if (storedRaw.isEmpty()) return false
+        val qDigits = MoneyMath.normalizeBengaliDigitsToAscii(rawQuery).filter { it in '0'..'9' }
+        if (qDigits.length < 3) return false
+        val storedNorm = normalizePhoneNumber(storedRaw)
+        val qNorm = normalizePhoneNumber(qDigits)
+        val storedLocal = if (storedNorm.startsWith("8801") && storedNorm.length == 13) "0${storedNorm.substring(3)}" else storedRaw
+        val qLocal = if (qNorm.startsWith("8801") && qNorm.length == 13) "0${qNorm.substring(3)}" else qDigits
+        return storedRaw.contains(qDigits) ||
+            storedNorm.contains(qDigits) ||
+            (qNorm.length >= 3 && storedNorm.contains(qNorm)) ||
+            storedLocal.contains(qDigits) ||
+            (qLocal.length >= 3 && storedLocal.contains(qLocal))
     }
 
     fun flipPerspectiveType(type: String): String {
@@ -191,6 +226,23 @@ object PartySyncService {
             .apply()
     }
 
+    fun getLastPushAtMillis(context: Context): Long {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getLong(KEY_LAST_PUSH_AT, 0L)
+    }
+
+    fun saveLastPushAtMillis(context: Context, timestamp: Long) {
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putLong(KEY_LAST_PUSH_AT, timestamp.coerceAtLeast(0L))
+            .apply()
+    }
+
+    fun wasExplicitlySignedOut(context: Context): Boolean {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_EXPLICIT_SIGN_OUT, false)
+    }
+
     private fun saveSession(context: Context, token: String, profile: PartySyncProfile) {
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
@@ -201,6 +253,9 @@ object PartySyncService {
             .putString(KEY_PHONE, profile.phone)
             .putString(KEY_BUSINESS_NAME, profile.businessName)
             .putString(KEY_CURRENCY_SYMBOL, profile.currencySymbol)
+            .putLong(KEY_LAST_PULL_AT, 0L)
+            .putLong(KEY_LAST_PUSH_AT, 0L)
+            .putBoolean(KEY_EXPLICIT_SIGN_OUT, false)
             .apply()
     }
 
@@ -214,11 +269,14 @@ object PartySyncService {
             .apply()
     }
 
-    fun signOut(context: Context) {
-        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    fun signOut(context: Context, userInitiated: Boolean = true) {
+        val editor = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .clear()
-            .apply()
+        if (userInitiated) {
+            editor.putBoolean(KEY_EXPLICIT_SIGN_OUT, true)
+        }
+        editor.apply()
     }
 
     @Suppress("DEPRECATION")
@@ -292,7 +350,9 @@ object PartySyncService {
             inviteCode = obj.optString("inviteCode", ""),
             viewToken = obj.optString("viewToken", ""),
             currencySymbol = obj.optString("currencySymbol", "৳").ifBlank { "৳" },
-            updatedAt = obj.optLong("updatedAt", 0L)
+            updatedAt = obj.optLong("updatedAt", 0L),
+            partyType = obj.optString("partyType", "CUSTOMER").ifBlank { "CUSTOMER" },
+            partyAddress = obj.optString("partyAddress", "")
         )
     }
 
@@ -379,7 +439,7 @@ object PartySyncService {
             executeOnce(req).use { resp ->
                 val body = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    return@withContext Result.failure(IllegalStateException(parseErrorMessage(body, resp.code)))
+                    return@withContext Result.failure(HttpStatusException(resp.code, parseErrorMessage(body, resp.code)))
                 }
                 val u = JSONObject(body).getJSONObject("user")
                 val profile = PartySyncProfile(
@@ -413,14 +473,18 @@ object PartySyncService {
                 executeOnce(req).use { resp ->
                     val body = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) {
-                        return@withContext Result.failure(IllegalStateException(parseErrorMessage(body, resp.code)))
+                        return@withContext Result.failure(HttpStatusException(resp.code, parseErrorMessage(body, resp.code)))
                     }
                     val root = JSONObject(body)
                     Result.success(
                         PartyLookupResult(
                             exists = root.optBoolean("exists", false),
                             displayName = root.optString("displayName", ""),
-                            businessName = root.optString("businessName", "")
+                            businessName = root.optString("businessName", ""),
+                            phone = root.optString("phone", ""),
+                            alreadyLinkedLedgerId = if (root.isNull("alreadyLinkedLedgerId")) null else root.optString("alreadyLinkedLedgerId", "").takeIf { it.isNotBlank() },
+                            alreadyLinkedStatus = if (root.isNull("alreadyLinkedStatus")) null else root.optString("alreadyLinkedStatus", "").takeIf { it.isNotBlank() },
+                            isSelf = root.optBoolean("isSelf", false)
                         )
                     )
                 }
@@ -457,6 +521,8 @@ object PartySyncService {
                 .put("customerUuid", customer.uuid)
                 .put("partyName", customer.name)
                 .put("partyPhone", customer.phone)
+                .put("partyType", customer.partyType)
+                .put("partyAddress", customer.address)
                 .put("currencySymbol", currencySymbol)
                 .put("sendLinkRequest", sendLinkRequest)
                 .put("transactions", txArr)
@@ -470,7 +536,7 @@ object PartySyncService {
             executeOnce(req).use { resp ->
                 val body = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    return@withContext Result.failure(IllegalStateException(parseErrorMessage(body, resp.code)))
+                    return@withContext Result.failure(HttpStatusException(resp.code, parseErrorMessage(body, resp.code)))
                 }
                 val root = JSONObject(body)
                 val ledger = parseLedger(root.getJSONObject("ledger"))
@@ -502,22 +568,22 @@ object PartySyncService {
                 .addHeader("Authorization", "Bearer $token")
                 .post(payload.toRequestBody(jsonMediaType))
                 .build()
-            executeOnce(req).use { resp ->
-                val body = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    return@withContext Result.failure(IllegalStateException(parseErrorMessage(body, resp.code)))
+                executeOnce(req).use { resp ->
+                    val body = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        return@withContext Result.failure(HttpStatusException(resp.code, parseErrorMessage(body, resp.code)))
+                    }
+                    val root = JSONObject(body)
+                    val ledger = parseLedger(root.getJSONObject("ledger"))
+                    val txArr = root.optJSONArray("transactions") ?: JSONArray()
+                    val txs = (0 until txArr.length()).map { parseTransaction(txArr.getJSONObject(it)) }
+                    Result.success(JoinLedgerOutcome(ledger, txs))
                 }
-                val root = JSONObject(body)
-                val ledger = parseLedger(root.getJSONObject("ledger"))
-                val txArr = root.optJSONArray("transactions") ?: JSONArray()
-                val txs = (0 until txArr.length()).map { parseTransaction(txArr.getJSONObject(it)) }
-                Result.success(JoinLedgerOutcome(ledger, txs))
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                Result.failure(e)
             }
-        } catch (e: Exception) {
-            if (e is CancellationException) throw e
-            Result.failure(e)
         }
-    }
 
     suspend fun respondToRequest(
         context: Context,
@@ -544,7 +610,7 @@ object PartySyncService {
             executeOnce(req).use { resp ->
                 val body = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    return@withContext Result.failure(IllegalStateException(parseErrorMessage(body, resp.code)))
+                    return@withContext Result.failure(HttpStatusException(resp.code, parseErrorMessage(body, resp.code)))
                 }
                 val root = JSONObject(body)
                 val ledger = parseLedger(root.getJSONObject("ledger"))
@@ -592,7 +658,35 @@ object PartySyncService {
             executeOnce(req).use { resp ->
                 val body = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    return@withContext Result.failure(IllegalStateException(parseErrorMessage(body, resp.code)))
+                    return@withContext Result.failure(HttpStatusException(resp.code, parseErrorMessage(body, resp.code)))
+                }
+                Result.success(Unit)
+            }
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteLedger(
+        context: Context,
+        ledgerId: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            val token = getSessionToken(context)
+                ?: return@withContext Result.failure(IllegalStateException("Not signed in"))
+            val url = "$baseUrl/api/ledgers".toHttpUrl().newBuilder()
+                .addPathSegment(ledgerId)
+                .build()
+            val req = Request.Builder()
+                .url(url)
+                .addHeader("Authorization", "Bearer $token")
+                .delete()
+                .build()
+            executeOnce(req).use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful && resp.code != 404) {
+                    return@withContext Result.failure(HttpStatusException(resp.code, parseErrorMessage(body, resp.code)))
                 }
                 Result.success(Unit)
             }
@@ -627,7 +721,7 @@ object PartySyncService {
             executeOnce(req).use { resp ->
                 val body = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    return@withContext Result.failure(IllegalStateException(parseErrorMessage(body, resp.code)))
+                    return@withContext Result.failure(HttpStatusException(resp.code, parseErrorMessage(body, resp.code)))
                 }
                 Result.success(status)
             }
@@ -642,31 +736,90 @@ object PartySyncService {
             try {
                 val token = getSessionToken(context)
                     ?: return@withContext Result.failure(IllegalStateException("Not signed in"))
-                val url = "$baseUrl/api/sync/pull".toHttpUrl().newBuilder()
-                    .addQueryParameter("since", sinceMillis.coerceAtLeast(0L).toString())
-                    .build()
+                var cursorSince = sinceMillis.coerceAtLeast(0L)
+                var afterId = ""
+                var ledgers: List<SharedLedgerDto> = emptyList()
+                var incomingRequests: List<SharedLedgerDto> = emptyList()
+                var serverTime = System.currentTimeMillis()
+                val txMap = LinkedHashMap<String, SharedTransactionDto>()
+
+                for (page in 0 until 20) {
+                    val urlBuilder = "$baseUrl/api/sync/pull".toHttpUrl().newBuilder()
+                        .addQueryParameter("since", cursorSince.toString())
+                    if (afterId.isNotBlank()) {
+                        urlBuilder.addQueryParameter("afterId", afterId)
+                    }
+                    val req = Request.Builder()
+                        .url(urlBuilder.build())
+                        .addHeader("Authorization", "Bearer $token")
+                        .get()
+                        .build()
+                    var hasMore = false
+                    var nextSince = cursorSince
+                    var nextAfterId = ""
+                    executeOnce(req).use { resp ->
+                        val body = resp.body?.string().orEmpty()
+                        if (!resp.isSuccessful) {
+                            return@withContext Result.failure(HttpStatusException(resp.code, parseErrorMessage(body, resp.code)))
+                        }
+                        val root = JSONObject(body)
+                        serverTime = root.optLong("serverTime", serverTime)
+                        if (page == 0) {
+                            val ledgersArr = root.optJSONArray("ledgers") ?: JSONArray()
+                            val reqsArr = root.optJSONArray("incomingRequests") ?: JSONArray()
+                            ledgers = (0 until ledgersArr.length()).map { parseLedger(ledgersArr.getJSONObject(it)) }
+                            incomingRequests = (0 until reqsArr.length()).map { parseLedger(reqsArr.getJSONObject(it)) }
+                        }
+                        val txsArr = root.optJSONArray("transactions") ?: JSONArray()
+                        for (i in 0 until txsArr.length()) {
+                            val dto = parseTransaction(txsArr.getJSONObject(i))
+                            txMap[dto.id] = dto
+                        }
+                        hasMore = root.optBoolean("hasMore", false)
+                        nextSince = root.optLong("nextSince", cursorSince)
+                        nextAfterId = root.optString("nextAfterId", "")
+                    }
+                    if (!hasMore) break
+                    cursorSince = nextSince
+                    afterId = nextAfterId
+                }
+
+                Result.success(
+                    SyncPullOutcome(
+                        serverTime = serverTime,
+                        ledgers = ledgers,
+                        transactions = txMap.values.toList(),
+                        incomingRequests = incomingRequests
+                    )
+                )
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                Result.failure(e)
+            }
+        }
+
+    suspend fun requestWebLoginCode(context: Context): Result<WebLoginCodeOutcome> =
+        withContext(Dispatchers.IO) {
+            try {
+                val token = getSessionToken(context)
+                    ?: return@withContext Result.failure(IllegalStateException("Sign in to Party Sync first"))
                 val req = Request.Builder()
-                    .url(url)
+                    .url("$baseUrl/api/auth/web-code")
                     .addHeader("Authorization", "Bearer $token")
-                    .get()
+                    .post("{}".toRequestBody(jsonMediaType))
                     .build()
                 executeOnce(req).use { resp ->
                     val body = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) {
-                        return@withContext Result.failure(IllegalStateException(parseErrorMessage(body, resp.code)))
+                        return@withContext Result.failure(HttpStatusException(resp.code, parseErrorMessage(body, resp.code)))
                     }
                     val root = JSONObject(body)
-                    val ledgersArr = root.optJSONArray("ledgers") ?: JSONArray()
-                    val txsArr = root.optJSONArray("transactions") ?: JSONArray()
-                    val reqsArr = root.optJSONArray("incomingRequests") ?: JSONArray()
-                    Result.success(
-                        SyncPullOutcome(
-                            serverTime = root.optLong("serverTime", System.currentTimeMillis()),
-                            ledgers = (0 until ledgersArr.length()).map { parseLedger(ledgersArr.getJSONObject(it)) },
-                            transactions = (0 until txsArr.length()).map { parseTransaction(txsArr.getJSONObject(it)) },
-                            incomingRequests = (0 until reqsArr.length()).map { parseLedger(reqsArr.getJSONObject(it)) }
-                        )
-                    )
+                    val code = root.optString("code", "").trim()
+                    val expiresAt = root.optLong("expiresAt", 0L)
+                    if (code.isBlank()) {
+                        return@withContext Result.failure(IllegalStateException("Server did not return a login code"))
+                    }
+                    Result.success(WebLoginCodeOutcome(code = code, expiresAt = expiresAt))
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e

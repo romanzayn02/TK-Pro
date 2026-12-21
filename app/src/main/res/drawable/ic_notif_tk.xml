@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+
+    <!-- Option 5 Minimalist Card + Bold TK Status-Bar Icon -->
+    <group
+        android:pivotX="12"
+        android:pivotY="12"
+        android:rotation="-7">
+        <path
+            android:pathData="M5.2,5.6 L18.8,5.6 Q21.5,5.6 21.5,8.3 L21.5,15.7 Q21.5,18.4 18.8,18.4 L5.2,18.4 Q2.5,18.4 2.5,15.7 L2.5,8.3 Q2.5,5.6 5.2,5.6 Z"
+            android:strokeColor="#FFFFFFFF"
+            android:strokeWidth="1.8"
+            android:strokeLineJoin="round" />
+
+        <!-- Bold Geometric T -->
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M5.9,8.7 h6.0 v1.55 h-2.1 v5.05 h-1.8 v-5.05 h-2.1 Z" />
+
+        <!-- Bold Geometric K -->
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M12.9,8.7 h1.75 v2.8 L17.0,8.7 h2.15 L15.9,12.0 L19.25,15.3 h-2.15 L14.65,12.7 v2.6 h-1.75 Z" />
+    </group>
+</vector>

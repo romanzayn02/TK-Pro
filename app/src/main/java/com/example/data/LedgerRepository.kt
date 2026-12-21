@@ -46,7 +46,8 @@ data class AppSettings(
     val lastSyncError: String = "",
     val localMutationVersion: Long = 0L,
     val lastDocsSyncedVersion: Long = 0L,
-    val lastSheetsSyncedVersion: Long = 0L
+    val lastSheetsSyncedVersion: Long = 0L,
+    val showCardQuickActions: Boolean = false
 ) {
     val effectiveProfilePhoto: String
         get() = profilePhotoUri.ifBlank { googlePhotoUrl }
@@ -81,6 +82,7 @@ class LedgerRepository(
         val CUSTOM_CATEGORIES = stringPreferencesKey("custom_categories")
         val PAYMENT_METHODS = stringPreferencesKey("payment_methods")
         val USE_DARK_GLASS = booleanPreferencesKey("use_dark_glass")
+        val SHOW_CARD_QUICK_ACTIONS = booleanPreferencesKey("show_card_quick_actions")
         val BIOMETRIC_LOCK_ENABLED = booleanPreferencesKey("biometric_lock_enabled")
         val IS_SETUP_COMPLETED = booleanPreferencesKey("is_setup_completed")
         val SYNCED_GOOGLE_DOC_ID = stringPreferencesKey("synced_google_doc_id")
@@ -184,7 +186,8 @@ class LedgerRepository(
             lastSyncError = prefs[Keys.LAST_SYNC_ERROR] ?: "",
             localMutationVersion = prefs[Keys.LOCAL_MUTATION_VERSION] ?: 0L,
             lastDocsSyncedVersion = prefs[Keys.LAST_DOCS_SYNCED_VERSION] ?: 0L,
-            lastSheetsSyncedVersion = prefs[Keys.LAST_SHEETS_SYNCED_VERSION] ?: 0L
+            lastSheetsSyncedVersion = prefs[Keys.LAST_SHEETS_SYNCED_VERSION] ?: 0L,
+            showCardQuickActions = prefs[Keys.SHOW_CARD_QUICK_ACTIONS] ?: false
         )
     }
 
@@ -619,6 +622,12 @@ class LedgerRepository(
         }
     }
 
+    suspend fun setShowCardQuickActions(enabled: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.SHOW_CARD_QUICK_ACTIONS] = enabled
+        }
+    }
+
     suspend fun updateGoogleDocsSyncInfo(
         docId: String,
         syncedAtMillis: Long = System.currentTimeMillis(),
@@ -982,8 +991,14 @@ class LedgerRepository(
                 }
 
                 val cloudCustomerIds = customers.map { it.id }.toMutableSet()
+                val cloudCustomersBySharedLedgerId = customers.filter { !it.sharedLedgerId.isNullOrBlank() }
+                    .associateBy { it.sharedLedgerId!! }.toMutableMap()
                 val cloudCustomersByUuid = customers.filter { it.uuid.isNotBlank() }
                     .associateBy { it.uuid }.toMutableMap()
+                val cloudCustomersByNormalizedPhone = customers.mapNotNull { cust ->
+                    val norm = PartySyncService.normalizePhoneNumber(cust.phone)
+                    if (norm.length >= 7) norm to cust else null
+                }.toMap().toMutableMap()
                 val cloudCustomersByPhoneIdentity = customers.filter { it.phone.isNotBlank() }
                     .associateBy { "${it.name.trim().lowercase()}_${it.phone.trim()}" }.toMutableMap()
                 val cloudCustomersByIdAndName = customers
@@ -991,8 +1006,11 @@ class LedgerRepository(
                 val localToMergedCustomerId = mutableMapOf<Long, Long>()
 
                 for (localCustomer in localCustomers) {
+                    val normLocalPhone = PartySyncService.normalizePhoneNumber(localCustomer.phone)
                     val phoneIdentityKey = "${localCustomer.name.trim().lowercase()}_${localCustomer.phone.trim()}"
-                    val existingCloud = (localCustomer.uuid.takeIf { it.isNotBlank() }?.let { cloudCustomersByUuid[it] })
+                    val existingCloud = (localCustomer.sharedLedgerId?.takeIf { it.isNotBlank() }?.let { cloudCustomersBySharedLedgerId[it] })
+                        ?: (localCustomer.uuid.takeIf { it.isNotBlank() }?.let { cloudCustomersByUuid[it] })
+                        ?: (if (normLocalPhone.length >= 7) cloudCustomersByNormalizedPhone[normLocalPhone] else null)
                         ?: (if (localCustomer.phone.isNotBlank()) cloudCustomersByPhoneIdentity[phoneIdentityKey] else null)
                         ?: cloudCustomersByIdAndName[localCustomer.id to localCustomer.name.trim().lowercase()]
 
@@ -1006,11 +1024,26 @@ class LedgerRepository(
                                 address = localCustomer.address,
                                 avatarColorHex = localCustomer.avatarColorHex,
                                 photoUri = localCustomer.photoUri ?: existingCloud.photoUri,
-                                updatedAt = localCustomer.updatedAt
+                                updatedAt = localCustomer.updatedAt,
+                                sharedLedgerId = existingCloud.sharedLedgerId ?: localCustomer.sharedLedgerId,
+                                sharedInviteCode = existingCloud.sharedInviteCode ?: localCustomer.sharedInviteCode,
+                                sharedViewToken = existingCloud.sharedViewToken ?: localCustomer.sharedViewToken,
+                                sharedLinkStatus = if (existingCloud.sharedLinkStatus != "LOCAL") {
+                                    existingCloud.sharedLinkStatus
+                                } else {
+                                    localCustomer.sharedLinkStatus
+                                }
                             )
                             val idx = customers.indexOfFirst { it.id == existingCloud.id }
                             if (idx >= 0) customers[idx] = updatedCust
+                            updatedCust.sharedLedgerId?.takeIf { it.isNotBlank() }?.let {
+                                cloudCustomersBySharedLedgerId[it] = updatedCust
+                            }
                             if (updatedCust.uuid.isNotBlank()) cloudCustomersByUuid[updatedCust.uuid] = updatedCust
+                            val normUpdatedPhone = PartySyncService.normalizePhoneNumber(updatedCust.phone)
+                            if (normUpdatedPhone.length >= 7) {
+                                cloudCustomersByNormalizedPhone[normUpdatedPhone] = updatedCust
+                            }
                             if (updatedCust.phone.isNotBlank()) {
                                 cloudCustomersByPhoneIdentity["${updatedCust.name.trim().lowercase()}_${updatedCust.phone.trim()}"] = updatedCust
                             }
@@ -1028,7 +1061,13 @@ class LedgerRepository(
                         )
                         customers.add(mergedCust)
                         cloudCustomerIds.add(newId)
+                        mergedCust.sharedLedgerId?.takeIf { it.isNotBlank() }?.let {
+                            cloudCustomersBySharedLedgerId[it] = mergedCust
+                        }
                         cloudCustomersByUuid[mergedCust.uuid] = mergedCust
+                        if (normLocalPhone.length >= 7) {
+                            cloudCustomersByNormalizedPhone[normLocalPhone] = mergedCust
+                        }
                         if (mergedCust.phone.isNotBlank()) {
                             cloudCustomersByPhoneIdentity[phoneIdentityKey] = mergedCust
                         }
@@ -1064,7 +1103,13 @@ class LedgerRepository(
                                 note = localTx.note,
                                 receiptUri = localTx.receiptUri ?: existingByUuid.receiptUri,
                                 timestamp = localTx.timestamp,
-                                updatedAt = localTx.updatedAt
+                                updatedAt = localTx.updatedAt,
+                                syncStatus = if (existingByUuid.syncStatus != "LOCAL") {
+                                    existingByUuid.syncStatus
+                                } else {
+                                    localTx.syncStatus
+                                },
+                                addedByRemote = existingByUuid.addedByRemote || localTx.addedByRemote
                             )
                             val idx = transactions.indexOfFirst { it.id == existingByUuid.id }
                             if (idx >= 0) transactions[idx] = updatedTx
@@ -1250,12 +1295,16 @@ class LedgerRepository(
         var appliedCount = 0
         val now = System.currentTimeMillis()
         val ledgerToLocalCustomerId = mutableMapOf<String, Long>()
+        val allCustomersCache = dao.getAllCustomersSnapshot().toMutableList()
 
         for (ledger in ledgers) {
             // Pending invitations meant for this user wait in incomingRequests until accepted
             if (!ledger.isOwner && ledger.status == "PENDING_ACCEPT") {
                 continue
             }
+            val remoteName = if (ledger.isOwner) ledger.partyName else ledger.ownerDisplayName
+            val remotePhone = if (ledger.isOwner) ledger.partyPhone else ledger.ownerPhone
+            val normRemotePhone = PartySyncService.normalizePhoneNumber(remotePhone)
             val targetUuid = if (ledger.isOwner) {
                 ledger.ownerCustomerUuid
             } else {
@@ -1267,41 +1316,101 @@ class LedgerRepository(
             } else {
                 null
             }
-            val matched = existingByLedger ?: existingByUuid
-            if (matched != null) {
-                dao.updateCustomerShareInfo(
-                    customerId = matched.id,
-                    sharedLedgerId = ledger.ledgerId,
-                    sharedInviteCode = ledger.inviteCode,
-                    sharedViewToken = ledger.viewToken,
-                    sharedLinkStatus = ledger.status,
-                    updatedAt = maxOf(matched.updatedAt, ledger.updatedAt)
-                )
-                ledgerToLocalCustomerId[ledger.ledgerId] = matched.id
-                appliedCount++
+            val existingByPhone = if (existingByLedger == null && existingByUuid == null && normRemotePhone.length >= 7) {
+                allCustomersCache.firstOrNull { cust ->
+                    PartySyncService.normalizePhoneNumber(cust.phone) == normRemotePhone &&
+                        (cust.sharedLedgerId.isNullOrBlank() || cust.sharedLedgerId == ledger.ledgerId)
+                }
             } else {
-                val remoteName = if (ledger.isOwner) ledger.partyName else ledger.ownerDisplayName
-                val remotePhone = if (ledger.isOwner) ledger.partyPhone else ledger.ownerPhone
-                val resolvedUuid = targetUuid.ifBlank { UUID.randomUUID().toString() }
-                val palette = listOf(0xFF0284C7, 0xFFE11D48, 0xFF10B981, 0xFFD97706, 0xFF8B5CF6, 0xFF2563EB)
-                val color = palette[Math.floorMod(remoteName.hashCode(), palette.size)]
-                val newCustId = dao.insertCustomer(
-                    CustomerEntity(
-                        name = remoteName.ifBlank { "Party" },
-                        phone = remotePhone,
-                        partyType = "CUSTOMER",
-                        avatarColorHex = color,
-                        createdAt = now,
-                        updatedAt = maxOf(now, ledger.updatedAt),
-                        uuid = resolvedUuid,
+                null
+            }
+            val matched = existingByLedger ?: existingByUuid ?: existingByPhone
+            val resolvedCustomerId: Long
+            if (matched != null) {
+                val updatedCustomer = if (ledger.isOwner && ledger.updatedAt > matched.updatedAt) {
+                    matched.copy(
+                        name = ledger.partyName.ifBlank { matched.name },
+                        phone = ledger.partyPhone.ifBlank { matched.phone },
+                        partyType = ledger.partyType.ifBlank { matched.partyType },
+                        address = ledger.partyAddress,
                         sharedLedgerId = ledger.ledgerId,
                         sharedInviteCode = ledger.inviteCode,
                         sharedViewToken = ledger.viewToken,
-                        sharedLinkStatus = ledger.status
+                        sharedLinkStatus = ledger.status,
+                        updatedAt = maxOf(matched.updatedAt, ledger.updatedAt)
+                    ).also { dao.updateCustomer(it) }
+                } else {
+                    dao.updateCustomerShareInfo(
+                        customerId = matched.id,
+                        sharedLedgerId = ledger.ledgerId,
+                        sharedInviteCode = ledger.inviteCode,
+                        sharedViewToken = ledger.viewToken,
+                        sharedLinkStatus = ledger.status,
+                        updatedAt = maxOf(matched.updatedAt, ledger.updatedAt)
                     )
-                )
-                ledgerToLocalCustomerId[ledger.ledgerId] = newCustId
+                    matched.copy(
+                        sharedLedgerId = ledger.ledgerId,
+                        sharedInviteCode = ledger.inviteCode,
+                        sharedViewToken = ledger.viewToken,
+                        sharedLinkStatus = ledger.status,
+                        updatedAt = maxOf(matched.updatedAt, ledger.updatedAt)
+                    )
+                }
+                resolvedCustomerId = matched.id
+                val cacheIdx = allCustomersCache.indexOfFirst { it.id == matched.id }
+                if (cacheIdx >= 0) allCustomersCache[cacheIdx] = updatedCustomer else allCustomersCache.add(updatedCustomer)
+                ledgerToLocalCustomerId[ledger.ledgerId] = resolvedCustomerId
                 appliedCount++
+            } else {
+                val resolvedUuid = targetUuid.ifBlank { UUID.randomUUID().toString() }
+                val palette = listOf(0xFF0284C7, 0xFFE11D48, 0xFF10B981, 0xFFD97706, 0xFF8B5CF6, 0xFF2563EB)
+                val color = palette[Math.floorMod(remoteName.hashCode(), palette.size)]
+                val newCustomer = CustomerEntity(
+                    name = remoteName.ifBlank { "Party" },
+                    phone = remotePhone,
+                    partyType = if (ledger.isOwner) ledger.partyType.ifBlank { "CUSTOMER" } else "CUSTOMER",
+                    address = if (ledger.isOwner) ledger.partyAddress else "",
+                    avatarColorHex = color,
+                    createdAt = now,
+                    updatedAt = if (ledger.updatedAt > 0L) ledger.updatedAt else now,
+                    uuid = resolvedUuid,
+                    sharedLedgerId = ledger.ledgerId,
+                    sharedInviteCode = ledger.inviteCode,
+                    sharedViewToken = ledger.viewToken,
+                    sharedLinkStatus = ledger.status
+                )
+                resolvedCustomerId = dao.insertCustomer(newCustomer)
+                allCustomersCache.add(newCustomer.copy(id = resolvedCustomerId))
+                ledgerToLocalCustomerId[ledger.ledgerId] = resolvedCustomerId
+                appliedCount++
+            }
+
+            // Auto-merge redundant LOCAL duplicate customers sharing the same normalized phone into this ledger.
+            if (normRemotePhone.length >= 7) {
+                val dupLocals = allCustomersCache.filter { dup ->
+                    dup.id != resolvedCustomerId &&
+                        dup.sharedLedgerId.isNullOrBlank() &&
+                        dup.sharedLinkStatus == "LOCAL" &&
+                        PartySyncService.normalizePhoneNumber(dup.phone) == normRemotePhone
+                }
+                if (dupLocals.isNotEmpty()) {
+                    val allTxs = dao.getAllTransactionsSnapshot()
+                    val existingUuids = allTxs
+                        .filter { it.customerId == resolvedCustomerId && it.uuid.isNotBlank() }
+                        .map { it.uuid }
+                        .toMutableSet()
+                    for (dup in dupLocals) {
+                        val dupTxs = allTxs.filter { it.customerId == dup.id }
+                        for (tx in dupTxs) {
+                            if (tx.uuid.isNotBlank() && tx.uuid in existingUuids) continue
+                            dao.updateTransaction(tx.copy(customerId = resolvedCustomerId))
+                            if (tx.uuid.isNotBlank()) existingUuids.add(tx.uuid)
+                        }
+                        dao.deleteCustomerById(dup.id)
+                        allCustomersCache.removeAll { it.id == dup.id }
+                        appliedCount++
+                    }
+                }
             }
         }
 
@@ -1312,6 +1421,7 @@ class LedgerRepository(
             val existingTx = dao.getTransactionByUuidSnapshot(tx.id)
             if (tx.isDeleted) {
                 if (existingTx != null) {
+                    deleteManagedInternalFileIfUnused(existingTx.receiptUri)
                     dao.deleteTransactionById(existingTx.id)
                     dao.touchCustomerUpdatedAt(localCustomerId, maxOf(now, tx.updatedAt))
                     appliedCount++
@@ -1339,7 +1449,7 @@ class LedgerRepository(
                     updatedAt = maxOf(now, tx.updatedAt)
                 )
                 appliedCount++
-            } else {
+            } else if (tx.updatedAt >= existingTx.updatedAt) {
                 dao.updateTransactionAndTouchCustomer(
                     transaction = existingTx.copy(
                         customerId = localCustomerId,
@@ -1356,7 +1466,16 @@ class LedgerRepository(
                     updatedAt = maxOf(existingTx.updatedAt, tx.updatedAt)
                 )
                 appliedCount++
+            } else if (existingTx.syncStatus != tx.confirmationStatus) {
+                dao.updateTransactionAndTouchCustomer(
+                    transaction = existingTx.copy(syncStatus = tx.confirmationStatus),
+                    updatedAt = existingTx.updatedAt
+                )
+                appliedCount++
             }
+        }
+        if (appliedCount > 0) {
+            markPendingCloudSync()
         }
         appliedCount
     }

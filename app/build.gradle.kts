@@ -16,7 +16,7 @@ android {
     targetSdk = 36
     versionCode = 2
     versionName = "1.1.0"
-    buildConfigField("String", "PARTY_SYNC_BASE_URL", "\"https://tkpro-sync.tkpro-rz.workers.dev\"")
+    buildConfigField("String", "PARTY_SYNC_BASE_URL", "\"https://tk-pro.rzlabs.workers.dev\"")
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -52,7 +52,7 @@ android {
       isMinifyEnabled = true
       isShrinkResources = true
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-      signingConfigs.findByName("release")?.let { signingConfig = it }
+      signingConfig = signingConfigs.findByName("release") ?: signingConfigs.findByName("debug")
     }
     debug {
       isMinifyEnabled = false

@@ -56,10 +56,14 @@ class PartySyncTest {
         assertEquals("DEBIT", PartySyncService.flipPerspectiveType("CREDIT"))
 
         assertEquals(
-            "https://tkpro-sync.tkpro-rz.workers.dev/s/tok_abc123",
+            "https://tk-pro.rzlabs.workers.dev/s/tok_abc123",
             PartySyncService.buildStatementUrl("tok_abc123")
         )
         assertEquals("", PartySyncService.buildStatementUrl("   "))
+        assertEquals(
+            "https://tk-pro.rzlabs.workers.dev/",
+            PartySyncService.webAppUrl
+        )
     }
 
     @Test
@@ -184,5 +188,200 @@ class PartySyncTest {
         val persistedTx = repository.getTransactionByIdSnapshot(legacyTxId)!!
         assertEquals(customer.uuid, persistedCustomer.uuid)
         assertEquals(txs.first().uuid, persistedTx.uuid)
+    }
+
+    @Test
+    fun `applyRemotePartySyncDelta imports and updates supplier partyType and address for owned ledger`() = runBlocking {
+        val supplierLedger = SharedLedgerDto(
+            ledgerId = "ldg_sup_1",
+            isOwner = true,
+            ownerUserId = "usr_me",
+            ownerDisplayName = "My Shop",
+            ownerPhone = "8801711000000",
+            partyName = "সাপ্লায়ার ট্রেডার্স",
+            partyPhone = "8801722000000",
+            partyUserId = null,
+            ownerCustomerUuid = "cust_sup_uuid_1",
+            partyCustomerUuid = null,
+            status = "WEB_ONLY",
+            inviteCode = "SUP123",
+            viewToken = "tok_sup_1",
+            currencySymbol = "৳",
+            updatedAt = 5000L,
+            partyType = "SUPPLIER",
+            partyAddress = "Chawk Bazar, Dhaka"
+        )
+
+        val firstApplied = repository.applyRemotePartySyncDelta(
+            ledgers = listOf(supplierLedger),
+            transactions = emptyList(),
+            myUserId = "usr_me"
+        )
+        assertEquals(1, firstApplied)
+
+        val inserted = database.ledgerDao().getCustomerBySharedLedgerIdSnapshot("ldg_sup_1")!!
+        assertEquals("SUPPLIER", inserted.partyType)
+        assertEquals("Chawk Bazar, Dhaka", inserted.address)
+        assertEquals("সাপ্লায়ার ট্রেডার্স", inserted.name)
+
+        // Subsequent remote edit from web updates partyType, address, name
+        val updatedLedger = supplierLedger.copy(
+            partyName = "সাপ্লায়ার হোলসেল",
+            partyAddress = "Gulistan, Dhaka",
+            updatedAt = 9000L
+        )
+        repository.applyRemotePartySyncDelta(
+            ledgers = listOf(updatedLedger),
+            transactions = emptyList(),
+            myUserId = "usr_me"
+        )
+        val refreshed = database.ledgerDao().getCustomerBySharedLedgerIdSnapshot("ldg_sup_1")!!
+        assertEquals("সাপ্লায়ার হোলসেল", refreshed.name)
+        assertEquals("Gulistan, Dhaka", refreshed.address)
+        assertEquals("SUPPLIER", refreshed.partyType)
+    }
+
+    @Test
+    fun `normalizePhoneNumber handles 10-digit BD numbers and matchesPhoneQuery works across formats`() {
+        assertEquals("8801303146512", PartySyncService.normalizePhoneNumber("1303146512"))
+        assertEquals("8801303146512", PartySyncService.normalizePhoneNumber("01303146512"))
+        assertEquals("8801303146512", PartySyncService.normalizePhoneNumber("+880 1303-146512"))
+
+        val stored = "+880 1303-146512"
+        assertTrue(PartySyncService.matchesPhoneQuery(stored, "01303146512"))
+        assertTrue(PartySyncService.matchesPhoneQuery(stored, "01303"))
+        assertTrue(PartySyncService.matchesPhoneQuery(stored, "1303146512"))
+        assertTrue(PartySyncService.matchesPhoneQuery(stored, "8801303146512"))
+        assertTrue(PartySyncService.matchesPhoneQuery(stored, "০১৩০৩"))
+        assertFalse(PartySyncService.matchesPhoneQuery(stored, "01711"))
+        assertFalse(PartySyncService.matchesPhoneQuery(stored, "01"))
+    }
+
+    @Test
+    fun `applyRemotePartySyncDelta matches existing LOCAL customer by normalized phone without duplicating`() = runBlocking {
+        val localId = repository.addCustomer(
+            name = "Rafi Local",
+            phone = "01303-146512",
+            partyType = "CUSTOMER",
+            address = ""
+        )
+
+        val remoteLedger = SharedLedgerDto(
+            ledgerId = "ldg_phone_match_1",
+            isOwner = false,
+            ownerUserId = "usr_rafi",
+            ownerDisplayName = "Rafi",
+            ownerPhone = "8801303146512",
+            partyName = "Ruman",
+            partyPhone = "8801719589487",
+            partyUserId = "usr_me",
+            ownerCustomerUuid = "owner_uuid_rafi",
+            partyCustomerUuid = null,
+            status = "LINKED",
+            inviteCode = "PH1234",
+            viewToken = "tok_phone_1",
+            currencySymbol = "৳",
+            updatedAt = 2000L
+        )
+
+        repository.applyRemotePartySyncDelta(
+            ledgers = listOf(remoteLedger),
+            transactions = emptyList(),
+            myUserId = "usr_me"
+        )
+
+        val all = repository.getAllCustomersSnapshot()
+        assertEquals(1, all.size)
+        assertEquals(localId, all.first().id)
+        assertEquals("ldg_phone_match_1", all.first().sharedLedgerId)
+        assertEquals("LINKED", all.first().sharedLinkStatus)
+    }
+
+    @Test
+    fun `applyRemotePartySyncDelta auto-merges redundant LOCAL duplicate transactions into LINKED ledger`() = runBlocking {
+        val linkedLocalId = database.ledgerDao().insertCustomer(
+            com.example.data.CustomerEntity(
+                name = "Rafi Linked",
+                phone = "+880 1303-146512",
+                uuid = "linked_cust_uuid",
+                sharedLedgerId = "ldg_rafi_linked",
+                sharedInviteCode = "RF1234",
+                sharedViewToken = "tok_rf",
+                sharedLinkStatus = "LINKED"
+            )
+        )
+        val duplicateLocalId = database.ledgerDao().insertCustomer(
+            com.example.data.CustomerEntity(
+                name = "Rafi Dup",
+                phone = "01303146512",
+                uuid = "dup_cust_uuid",
+                sharedLedgerId = null,
+                sharedLinkStatus = "LOCAL"
+            )
+        )
+        val dupTxId = database.ledgerDao().insertTransaction(
+            com.example.data.TransactionEntity(
+                customerId = duplicateLocalId,
+                type = "DEBIT",
+                amount = 250.0,
+                category = "বাকি",
+                paymentMethod = "CASH",
+                uuid = "tx_from_dup_1"
+            )
+        )
+        // Also insert an already-present uuid on the linked customer to confirm no duplicate tx copy
+        database.ledgerDao().insertTransaction(
+            com.example.data.TransactionEntity(
+                customerId = linkedLocalId,
+                type = "CREDIT",
+                amount = 100.0,
+                category = "জমা",
+                paymentMethod = "CASH",
+                uuid = "tx_shared_same"
+            )
+        )
+        database.ledgerDao().insertTransaction(
+            com.example.data.TransactionEntity(
+                customerId = duplicateLocalId,
+                type = "CREDIT",
+                amount = 100.0,
+                category = "জমা",
+                paymentMethod = "CASH",
+                uuid = "tx_shared_same"
+            )
+        )
+
+        val remoteLedger = SharedLedgerDto(
+            ledgerId = "ldg_rafi_linked",
+            isOwner = true,
+            ownerUserId = "usr_me",
+            ownerDisplayName = "Ruman",
+            ownerPhone = "8801719589487",
+            partyName = "Rafi",
+            partyPhone = "8801303146512",
+            partyUserId = "usr_rafi",
+            ownerCustomerUuid = "linked_cust_uuid",
+            partyCustomerUuid = "party_uuid_rafi",
+            status = "LINKED",
+            inviteCode = "RF1234",
+            viewToken = "tok_rf",
+            currencySymbol = "৳",
+            updatedAt = 3000L
+        )
+
+        repository.applyRemotePartySyncDelta(
+            ledgers = listOf(remoteLedger),
+            transactions = emptyList(),
+            myUserId = "usr_me"
+        )
+
+        val remainingCustomers = repository.getAllCustomersSnapshot()
+        assertEquals(1, remainingCustomers.size)
+        assertEquals(linkedLocalId, remainingCustomers.first().id)
+
+        val migratedTx = repository.getTransactionByIdSnapshot(dupTxId)!!
+        assertEquals(linkedLocalId, migratedTx.customerId)
+        val remainingTxs = repository.getAllTransactionsSnapshot().filter { it.customerId == linkedLocalId }
+        assertEquals(2, remainingTxs.size)
     }
 }

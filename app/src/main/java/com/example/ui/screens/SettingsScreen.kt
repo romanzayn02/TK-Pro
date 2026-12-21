@@ -99,6 +99,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.example.data.AppSettings
+import com.example.data.PartySyncService
 import com.example.ui.AppStrings
 import com.example.ui.BiometricAuthHelper
 import com.example.ui.GoogleDocsSyncAction
@@ -555,6 +556,140 @@ fun SettingsScreen(
                                     }
                                 }
 
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    SpringyLiquidButton(
+                                        onClick = { if (!partySyncState.isBusy) viewModel.generateWebLoginCode() },
+                                        accentColor = TallyCyanRefraction,
+                                        secondaryColor = Color(0xFF0284C7),
+                                        modifier = Modifier.weight(1f),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
+                                    ) {
+                                        if (partySyncState.isBusy) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(16.dp),
+                                                strokeWidth = 2.dp,
+                                                color = Color.White
+                                            )
+                                        } else {
+                                            Icon(
+                                                imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = if (strings.isBn) "ওয়েব লগইন কোড" else "Web Login Code",
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                    SpringyLiquidButton(
+                                        onClick = { if (!partySyncState.isBusy) viewModel.syncAllCustomersToCloudflareWeb() },
+                                        accentColor = TallyEmeraldGreen,
+                                        secondaryColor = Color(0xFF059669),
+                                        modifier = Modifier.weight(1f),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
+                                    ) {
+                                        if (partySyncState.isBusy) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(16.dp),
+                                                strokeWidth = 2.dp,
+                                                color = Color.White
+                                            )
+                                        } else {
+                                            Icon(
+                                                imageVector = Icons.Default.CloudUpload,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = if (strings.isBn) "সব ওয়েবে সিঙ্ক" else "Sync All to Web",
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+
+                                val webCode = partySyncState.webLoginCode
+                                val isCodeValid = !webCode.isNullOrBlank() &&
+                                    (partySyncState.webLoginCodeExpiresAt == 0L ||
+                                        partySyncState.webLoginCodeExpiresAt > System.currentTimeMillis())
+                                if (isCodeValid) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .border(
+                                                width = 1.dp,
+                                                color = TallyCyanRefraction.copy(alpha = 0.45f),
+                                                shape = RoundedCornerShape(14.dp)
+                                            )
+                                            .background(TallyCyanRefraction.copy(alpha = 0.08f))
+                                            .padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text(
+                                            text = if (strings.isBn) {
+                                                "ওয়েব অ্যাপে এই কোডটি দিন (৫ মিনিট মেয়াদ):"
+                                            } else {
+                                                "Enter this code in the Web App (5 min):"
+                                            },
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = webCode.orEmpty(),
+                                                style = MaterialTheme.typography.headlineSmall,
+                                                fontWeight = FontWeight.ExtraBold,
+                                                color = TallyCyanRefraction
+                                            )
+                                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                IconButton(
+                                                    onClick = {
+                                                        val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                                        cb?.setPrimaryClip(ClipData.newPlainText("TK Pro Web Code", webCode))
+                                                        viewModel.showStatusMessage(
+                                                            if (strings.isBn) "কোড কপি হয়েছে" else "Web login code copied"
+                                                        )
+                                                    }
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Default.ContentCopy,
+                                                        contentDescription = if (strings.isBn) "কোড কপি" else "Copy Code"
+                                                    )
+                                                }
+                                                SpringyLiquidButton(
+                                                    onClick = {
+                                                        IntentHelpers.safeLaunchUrl(context, PartySyncService.webAppUrl) {
+                                                            viewModel.showStatusMessage(
+                                                                if (strings.isBn) "ব্রাউজার খোলা যায়নি" else "No browser app found"
+                                                            )
+                                                        }
+                                                    },
+                                                    accentColor = TallyCyanRefraction,
+                                                    secondaryColor = Color(0xFF0284C7),
+                                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                                ) {
+                                                    Text(
+                                                        text = if (strings.isBn) "ওয়েব খুলুন" else "Open Web",
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        fontWeight = FontWeight.Bold
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
                                 if (partySyncState.incomingRequests.isNotEmpty()) {
                                     Text(
                                         text = if (strings.isBn) "অপেক্ষমান খাতা রিকোয়েস্ট:" else "Pending Link Requests:",
@@ -656,7 +791,7 @@ fun SettingsScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            if (isSyncingDocs) {
+                            if (uiState.isSyncing) {
                                 CircularProgressIndicator(
                                     modifier = Modifier.size(20.dp),
                                     strokeWidth = 2.dp,
@@ -1238,6 +1373,50 @@ fun SettingsScreen(
                             },
                             modifier = Modifier.weight(1f),
                             testTag = "theme_light_glass_chip"
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable {
+                                viewModel.setShowCardQuickActions(!settings.showCardQuickActions)
+                            }
+                            .padding(vertical = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp)
+                        ) {
+                            Text(
+                                text = if (strings.isBn) "কার্ডে দ্রুত অ্যাকশন বাটন" else "Card Quick Action Buttons",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = if (strings.isBn) {
+                                    "কন্ট্যাক্টের নিচে কল, মেসেজ, ↑, ↓ বাটন দেখান"
+                                } else {
+                                    "Show Call, SMS, ↑, ↓ buttons under each card"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = settings.showCardQuickActions,
+                            onCheckedChange = { enabled ->
+                                viewModel.setShowCardQuickActions(enabled)
+                            },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = TallyCyanRefraction
+                            ),
+                            modifier = Modifier.testTag("toggle_card_quick_actions_switch")
                         )
                     }
                 }

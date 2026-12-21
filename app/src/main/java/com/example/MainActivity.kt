@@ -1,12 +1,16 @@
 package com.example
 
+import android.Manifest
 import android.app.Activity
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
@@ -25,6 +29,7 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -80,6 +85,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -89,6 +95,8 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.data.PartySyncBackgroundJobService
+import com.example.data.TransactionNotificationHelper
 import com.example.ui.BiometricLockScreen
 import com.example.ui.LedgerViewModel
 import com.example.ui.LocalizationProvider
@@ -128,6 +136,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         initialDeepLinkCode = extractInviteCodeFromIntent(intent)
+        PartySyncBackgroundJobService.schedule(this)
         setContent {
             val ledgerViewModel: LedgerViewModel = viewModel()
             attachedViewModel = ledgerViewModel
@@ -179,6 +188,7 @@ fun TallyKhataProApp(
     val useDarkGlass = uiState.settings.useDarkGlassTheme
 
     var showAddCustomerSheet by rememberSaveable { mutableStateOf(false) }
+    var prefillAddCustomerPhone by rememberSaveable { mutableStateOf("") }
     var activeTxSheetType by rememberSaveable { mutableStateOf<String?>(null) }
     var activeTxSheetCustomerId by rememberSaveable { mutableStateOf<Long?>(null) }
     var editingTransactionId by rememberSaveable { mutableStateOf<Long?>(null) }
@@ -204,6 +214,24 @@ fun TallyKhataProApp(
     }
 
     val context = LocalContext.current
+
+    val notifPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        TransactionNotificationHelper.markAskedNotificationPermission(context)
+    }
+
+    LaunchedEffect(partySyncState.isSignedIn) {
+        if (partySyncState.isSignedIn && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            TransactionNotificationHelper.shouldAskNotificationPermission(context)
+        ) {
+            TransactionNotificationHelper.markAskedNotificationPermission(context)
+            try {
+                notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            } catch (_: Exception) {
+            }
+        }
+    }
 
     val editingTransaction = remember(editingTransactionId, uiState.allTransactionsWithCustomer) {
         editingTransactionId?.let { id ->
@@ -517,7 +545,14 @@ fun TallyKhataProApp(
                                             onSearchQueryChange = { viewModel.setSearchQuery(it) },
                                             onFilterChange = { viewModel.setCustomerFilter(it) },
                                             onOpenCustomerDetail = { viewModel.openCustomerDetail(it) },
-                                            onOpenAddCustomer = { showAddCustomerSheet = true },
+                                            onOpenAddCustomer = {
+                                                prefillAddCustomerPhone = ""
+                                                showAddCustomerSheet = true
+                                            },
+                                            onOpenAddCustomerWithPhone = { ph ->
+                                                prefillAddCustomerPhone = ph
+                                                showAddCustomerSheet = true
+                                            },
                                             onOpenQuickEntry = { type, customerId ->
                                                 if (uiState.customersWithBalance.isEmpty()) {
                                                     showAddCustomerSheet = true
@@ -538,6 +573,9 @@ fun TallyKhataProApp(
                                             incomingLinkRequests = partySyncState.incomingRequests,
                                             onRespondLinkRequest = { ledgerId, accept ->
                                                 viewModel.respondToIncomingLinkRequest(ledgerId, accept)
+                                            },
+                                            onConfirmPendingTransaction = { txId, confirm ->
+                                                viewModel.confirmOrDisputeSharedTransaction(txId, confirm)
                                             },
                                             onSearchingChanged = { searching ->
                                                 isDashboardSearching = searching
@@ -590,7 +628,10 @@ fun TallyKhataProApp(
                                     strings = strings,
                                     useDarkGlass = useDarkGlass,
                                     onSelectTab = { viewModel.selectTab(it) },
-                                    onAddCustomerClick = { showAddCustomerSheet = true }
+                                    onAddCustomerClick = {
+                                        prefillAddCustomerPhone = ""
+                                        showAddCustomerSheet = true
+                                    }
                                 )
                             }
                         }
@@ -601,9 +642,21 @@ fun TallyKhataProApp(
                             strings = strings,
                             useDarkGlass = useDarkGlass,
                             currencySymbol = uiState.settings.currencySymbol,
+                            initialPhone = prefillAddCustomerPhone,
+                            existingCustomers = uiState.customersWithBalance,
+                            isPartySyncSignedIn = partySyncState.isSignedIn,
+                            onLookupPartyByPhone = { ph, cb -> viewModel.lookupPartyByPhone(ph, cb) },
+                            onOpenExistingCustomer = { id ->
+                                showAddCustomerSheet = false
+                                prefillAddCustomerPhone = ""
+                                viewModel.openCustomerDetail(id)
+                            },
                             onSuppressAutoLock = { viewModel.suppressNextAutoLock() },
-                            onDismiss = { showAddCustomerSheet = false },
-                            onSaveCustomer = { name, phone, partyType, address, openingDebit, openingCredit, photoUri ->
+                            onDismiss = {
+                                showAddCustomerSheet = false
+                                prefillAddCustomerPhone = ""
+                            },
+                            onSaveCustomer = { name, phone, partyType, address, openingDebit, openingCredit, photoUri, sendLinkRequest ->
                                 viewModel.addCustomer(
                                     name = name,
                                     phone = phone,
@@ -611,9 +664,11 @@ fun TallyKhataProApp(
                                     address = address,
                                     openingDebit = openingDebit,
                                     openingCredit = openingCredit,
-                                    photoUri = photoUri
+                                    photoUri = photoUri,
+                                    sendLinkRequestIfRegistered = sendLinkRequest
                                 ) {
                                     showAddCustomerSheet = false
+                                    prefillAddCustomerPhone = ""
                                 }
                             },
                             onPermissionMessage = { msg ->
@@ -825,24 +880,15 @@ private fun TopLiquidAppBar(
                 Box(
                     modifier = Modifier
                         .size(40.dp)
-                        .clip(RoundedCornerShape(13.dp))
-                        .background(
-                            Brush.linearGradient(
-                                listOf(
-                                    TallyRubyRed.copy(alpha = 0.25f),
-                                    TallyCyanRefraction.copy(alpha = 0.22f)
-                                )
-                            )
-                        )
-                        .border(1.2.dp, TallyRubyRed.copy(alpha = 0.65f), RoundedCornerShape(13.dp)),
+                        .clip(RoundedCornerShape(12.dp))
+                        .border(1.1.dp, TallyCyanRefraction.copy(alpha = 0.45f), RoundedCornerShape(12.dp)),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text(
-                        text = currencySymbol,
-                        style = MaterialTheme.typography.titleLarge,
-                        color = TallyRubyRed,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1
+                    Image(
+                        painter = painterResource(id = R.drawable.ic_brand_tkpro),
+                        contentDescription = appTitle,
+                        contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
                     )
                 }
                 Text(

@@ -32,6 +32,7 @@ import com.example.data.PartySyncService
 import com.example.data.ShareLedgerOutcome
 import com.example.data.SharedLedgerDto
 import com.example.data.TransactionEntity
+import com.example.data.TransactionNotificationHelper
 import com.example.data.TransactionWithCustomer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -55,6 +56,8 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 
@@ -94,15 +97,23 @@ data class LedgerUiState(
     val currentTab: MainTab = MainTab.DASHBOARD,
     val statusBannerMessage: String? = null,
     val isSyncingGoogleDocs: Boolean = false,
+    val isSyncingPartyCloud: Boolean = false,
     val isNetworkOnline: Boolean = true,
     val isSyncFailedOfflineMode: Boolean = false,
-    val isBiometricUnlocked: Boolean = false
+    val isBiometricUnlocked: Boolean = false,
+    val pendingIncomingTransactions: List<TransactionWithCustomer> = emptyList(),
+    val pendingCountByCustomerId: Map<Long, Int> = emptyMap()
 ) {
+    val isSyncing: Boolean
+        get() = isSyncingGoogleDocs || isSyncingPartyCloud
+
     val isOfflineMode: Boolean
-        get() = !isNetworkOnline ||
-            isSyncFailedOfflineMode ||
-            ((settings.syncedGoogleDocId.isNotBlank() || settings.syncedGoogleSheetId.isNotBlank()) &&
-                (settings.hasPendingCloudSync || settings.lastSyncError.isNotBlank()))
+        get() = !isSyncing && (
+            !isNetworkOnline ||
+                isSyncFailedOfflineMode ||
+                ((settings.syncedGoogleDocId.isNotBlank() || settings.syncedGoogleSheetId.isNotBlank()) &&
+                    settings.lastSyncError.isNotBlank())
+            )
 }
 
 data class PartySyncUiState(
@@ -115,7 +126,9 @@ data class PartySyncUiState(
     val isBusy: Boolean = false,
     val incomingRequests: List<SharedLedgerDto> = emptyList(),
     val pendingDeepLinkInviteCode: String? = null,
-    val lastPullAtMillis: Long = 0L
+    val lastPullAtMillis: Long = 0L,
+    val webLoginCode: String? = null,
+    val webLoginCodeExpiresAt: Long = 0L
 )
 
 private data class ComputedLedgerData(
@@ -128,7 +141,9 @@ private data class ComputedLedgerData(
     val selectedCustomerDetail: CustomerWithBalance?,
     val selectedCustomerTransactions: List<TransactionEntity>,
     val searchQuery: String,
-    val activeFilter: CustomerFilter
+    val activeFilter: CustomerFilter,
+    val pendingIncomingTransactions: List<TransactionWithCustomer>,
+    val pendingCountByCustomerId: Map<Long, Int>
 )
 
 class LedgerViewModel(
@@ -155,6 +170,7 @@ class LedgerViewModel(
     private val _selectedCustomerId = MutableStateFlow<Long?>(null)
     private val _statusBannerMessage = MutableStateFlow<String?>(null)
     private val _isSyncingGoogleDocs = MutableStateFlow(false)
+    private val _isSyncingPartyCloud = MutableStateFlow(false)
     private val _isNetworkOnline = MutableStateFlow(checkIsOnline())
     private val _isSyncFailedOfflineMode = MutableStateFlow(false)
     private val _isBiometricUnlocked = MutableStateFlow(false)
@@ -172,6 +188,10 @@ class LedgerViewModel(
     val partySyncState: StateFlow<PartySyncUiState> = _partySyncState.asStateFlow()
 
     private val syncMutex = Mutex()
+    private val isPullingPartySync = AtomicBoolean(false)
+    private val isPushingPendingPartySync = AtomicBoolean(false)
+    private val activePartySyncOps = AtomicInteger(0)
+    private val googleAutoPushSeq = AtomicLong(0L)
     @Volatile
     private var isAppInForeground: Boolean = true
     @Volatile
@@ -268,7 +288,7 @@ class LedgerViewModel(
         cloudPollingJob?.cancel()
         cloudPollingJob = viewModelScope.launch {
             while (isActive) {
-                delay(12000L)
+                delay(30000L)
                 if (isAppInForeground && !syncMutex.isLocked) {
                     checkForCloudChangesAndMerge()
                     if (_partySyncState.value.isSignedIn && checkIsOnline()) {
@@ -283,6 +303,9 @@ class LedgerViewModel(
         reconnectSyncJob?.cancel()
         reconnectSyncJob = viewModelScope.launch {
             delay(700L)
+            if (_partySyncState.value.isSignedIn && checkIsOnline()) {
+                pullPartySyncDelta(showBanner = false)
+            }
             val latestSettings = repository.settingsFlow.first { it.isSettingsLoaded }
             val hasCloudTarget = latestSettings.syncedGoogleDocId.isNotBlank() ||
                 latestSettings.syncedGoogleSheetId.isNotBlank()
@@ -376,6 +399,10 @@ class LedgerViewModel(
                 }
             }
             startCloudPollingLoop()
+            val signedInGoogleEmail = _signedInEmail.value.orEmpty()
+            if (signedInGoogleEmail.isNotBlank()) {
+                tryAutoConnectPartySyncForGoogleEmail(signedInGoogleEmail, ignoreExplicitSignOut = false)
+            }
             if (_partySyncState.value.isSignedIn && checkIsOnline()) {
                 pullPartySyncDelta(showBanner = false)
             }
@@ -490,7 +517,8 @@ class LedgerViewModel(
             } else {
                 item.customer.name.lowercase().contains(trimmedQuery) ||
                     item.customer.phone.lowercase().contains(trimmedQuery) ||
-                    item.customer.address.lowercase().contains(trimmedQuery)
+                    item.customer.address.lowercase().contains(trimmedQuery) ||
+                    PartySyncService.matchesPhoneQuery(item.customer.phone, query)
             }
             val matchesFilter = when (filter) {
                 CustomerFilter.ALL -> true
@@ -527,6 +555,14 @@ class LedgerViewModel(
             )
         }.orEmpty()
 
+        val pendingIncoming = txWithCustomer
+            .filter { it.transaction.addedByRemote && it.transaction.syncStatus == "PENDING" }
+            .sortedWith(
+                compareByDescending<TransactionWithCustomer> { it.transaction.timestamp }
+                    .thenByDescending { it.transaction.id }
+            )
+        val pendingCountMap = pendingIncoming.groupingBy { it.transaction.customerId }.eachCount()
+
         ComputedLedgerData(
             settings = settings,
             summary = summary,
@@ -537,7 +573,9 @@ class LedgerViewModel(
             selectedCustomerDetail = selectedDetail,
             selectedCustomerTransactions = selectedTxs,
             searchQuery = query,
-            activeFilter = filter
+            activeFilter = filter,
+            pendingIncomingTransactions = pendingIncoming,
+            pendingCountByCustomerId = pendingCountMap
         )
     }.flowOn(Dispatchers.Default)
 
@@ -548,7 +586,8 @@ class LedgerViewModel(
         _isSyncingGoogleDocs,
         _isNetworkOnline,
         _isSyncFailedOfflineMode,
-        _isBiometricUnlocked
+        _isBiometricUnlocked,
+        _isSyncingPartyCloud
     ) { arr ->
         val computed = arr[0] as ComputedLedgerData
         val tab = arr[1] as MainTab
@@ -557,6 +596,7 @@ class LedgerViewModel(
         val online = arr[4] as Boolean
         val syncFailedOffline = arr[5] as Boolean
         val biometricUnlocked = arr[6] as Boolean
+        val syncingPartyCloud = arr[7] as Boolean
 
         LedgerUiState(
             settings = computed.settings,
@@ -572,9 +612,12 @@ class LedgerViewModel(
             currentTab = tab,
             statusBannerMessage = bannerMsg,
             isSyncingGoogleDocs = syncing,
+            isSyncingPartyCloud = syncingPartyCloud,
             isNetworkOnline = online,
             isSyncFailedOfflineMode = syncFailedOffline,
-            isBiometricUnlocked = biometricUnlocked
+            isBiometricUnlocked = biometricUnlocked,
+            pendingIncomingTransactions = computed.pendingIncomingTransactions,
+            pendingCountByCustomerId = computed.pendingCountByCustomerId
         )
     }.stateIn(
         scope = viewModelScope,
@@ -623,10 +666,10 @@ class LedgerViewModel(
         openingDebit: Double = 0.0,
         openingCredit: Double = 0.0,
         photoUri: String? = null,
+        sendLinkRequestIfRegistered: Boolean = false,
         onCreated: (Long) -> Unit = {}
     ) {
         if (name.isBlank()) return
-        recordLocalMutation()
         val palette = listOf(
             0xFF0284C7,
             0xFFE11D48,
@@ -638,13 +681,30 @@ class LedgerViewModel(
         val color = palette[Math.floorMod(name.hashCode(), palette.size)]
         viewModelScope.launch {
             val appCtx = getApplication<Application>()
+            val currentSettings = currentSettingsSnapshot()
+            val isBn = !currentSettings.language.equals("EN", ignoreCase = true)
+            val normPhone = PartySyncService.normalizePhoneNumber(phone)
+            if (normPhone.length >= 7) {
+                val existing = repository.getAllCustomersSnapshot().firstOrNull {
+                    PartySyncService.normalizePhoneNumber(it.phone) == normPhone
+                }
+                if (existing != null) {
+                    _selectedCustomerId.value = existing.id
+                    _statusBannerMessage.value = if (isBn) {
+                        "এই নম্বরের হিসাব আগে থেকেই আছে — ${existing.name} খোলা হলো"
+                    } else {
+                        "Account already exists — opened ${existing.name}"
+                    }
+                    onCreated(existing.id)
+                    return@launch
+                }
+            }
+            recordLocalMutation()
             val resolvedPhoto = if (!photoUri.isNullOrBlank()) {
                 photoUri
             } else {
                 lookupAndSaveContactPhotoForPhone(appCtx, phone, "customer_new")
             }
-            val currentSettings = currentSettingsSnapshot()
-            val isBn = !currentSettings.language.equals("EN", ignoreCase = true)
             val safeDebit = if (MoneyMath.isValidPositiveAmount(openingDebit)) openingDebit else 0.0
             val safeCredit = if (MoneyMath.isValidPositiveAmount(openingCredit)) openingCredit else 0.0
             val newId = repository.addCustomerWithOpeningTransactions(
@@ -665,6 +725,14 @@ class LedgerViewModel(
                 "✅ ${name.trim()} added to ledger"
             }
             onCreated(newId)
+            if (_partySyncState.value.isSignedIn && checkIsOnline()) {
+                launch {
+                    syncCustomerToCloudflareIfSignedIn(
+                        customerId = newId,
+                        sendLinkRequest = sendLinkRequestIfRegistered
+                    )
+                }
+            }
             triggerAutoSyncGoogleDocsIfConfigured()
         }
     }
@@ -744,6 +812,8 @@ class LedgerViewModel(
     fun deleteCustomer(customerId: Long) {
         recordLocalMutation()
         viewModelScope.launch {
+            val appCtx = getApplication<Application>()
+            val existing = repository.getCustomerByIdSnapshot(customerId)
             repository.deleteCustomer(customerId)
             if (_selectedCustomerId.value == customerId) {
                 _selectedCustomerId.value = null
@@ -755,6 +825,17 @@ class LedgerViewModel(
                 if (isInd) "হিসাবটি মুছে ফেলা হয়েছে" else "কাস্টমার হিসাব মুছে ফেলা হয়েছে"
             } else {
                 if (isInd) "Account deleted" else "Customer account deleted"
+            }
+            val sharedLedgerId = existing?.sharedLedgerId
+            if (!sharedLedgerId.isNullOrBlank() && _partySyncState.value.isSignedIn && checkIsOnline()) {
+                launch {
+                    val res = PartySyncService.deleteLedger(appCtx, sharedLedgerId)
+                    res.onFailure { err ->
+                        if ((err as? HttpStatusException)?.code == 401) {
+                            handlePartySyncUnauthorized(appCtx)
+                        }
+                    }
+                }
             }
             triggerAutoSyncGoogleDocsIfConfigured()
         }
@@ -797,11 +878,15 @@ class LedgerViewModel(
             }
             val customer = repository.getCustomerByIdSnapshot(customerId)
             val savedTx = repository.getTransactionByIdSnapshot(savedTxId)
-            if (customer?.sharedLedgerId != null && savedTx != null &&
-                _partySyncState.value.isSignedIn && checkIsOnline()
-            ) {
-                launch {
-                    pushSingleTransactionToPartySync(customer.sharedLedgerId, savedTx, isDeleted = false)
+            if (_partySyncState.value.isSignedIn && checkIsOnline()) {
+                if (customer?.sharedLedgerId != null && savedTx != null) {
+                    launch {
+                        pushSingleTransactionToPartySync(customer.sharedLedgerId, savedTx, isDeleted = false)
+                    }
+                } else if (customer != null) {
+                    launch {
+                        syncCustomerToCloudflareIfSignedIn(customerId)
+                    }
                 }
             }
             triggerAutoSyncGoogleDocsIfConfigured()
@@ -842,11 +927,15 @@ class LedgerViewModel(
             }
             val customer = repository.getCustomerByIdSnapshot(customerId)
             val updatedTx = repository.getTransactionByIdSnapshot(transactionId)
-            if (customer?.sharedLedgerId != null && updatedTx != null &&
-                _partySyncState.value.isSignedIn && checkIsOnline()
-            ) {
-                launch {
-                    pushSingleTransactionToPartySync(customer.sharedLedgerId, updatedTx, isDeleted = false)
+            if (_partySyncState.value.isSignedIn && checkIsOnline()) {
+                if (customer?.sharedLedgerId != null && updatedTx != null) {
+                    launch {
+                        pushSingleTransactionToPartySync(customer.sharedLedgerId, updatedTx, isDeleted = false)
+                    }
+                } else if (customer != null) {
+                    launch {
+                        syncCustomerToCloudflareIfSignedIn(customerId)
+                    }
                 }
             }
             triggerAutoSyncGoogleDocsIfConfigured()
@@ -913,6 +1002,12 @@ class LedgerViewModel(
         }
     }
 
+    fun setShowCardQuickActions(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setShowCardQuickActions(enabled)
+        }
+    }
+
     fun updateBusinessSettings(
         businessName: String,
         ownerPhone: String,
@@ -922,6 +1017,19 @@ class LedgerViewModel(
         recordLocalMutation()
         viewModelScope.launch {
             repository.updateBusinessSettings(businessName, ownerPhone, currencySymbol, accountType)
+            if (_partySyncState.value.isSignedIn && checkIsOnline()) {
+                PartySyncService.updateProfile(
+                    context = getApplication(),
+                    phone = ownerPhone.trim(),
+                    businessName = businessName.trim(),
+                    currencySymbol = currencySymbol.ifBlank { "৳" }
+                ).onSuccess { profile ->
+                    _partySyncState.value = _partySyncState.value.copy(
+                        phone = profile.phone,
+                        businessName = profile.businessName
+                    )
+                }
+            }
             val isBn = !currentSettingsSnapshot().language.equals("EN", ignoreCase = true)
             _statusBannerMessage.value = if (isBn) {
                 "✅ প্রোফাইল তথ্য ও কারেন্সি আপডেট করা হয়েছে"
@@ -980,6 +1088,19 @@ class LedgerViewModel(
                 language = language,
                 accountType = accountType
             )
+            if (_partySyncState.value.isSignedIn && checkIsOnline()) {
+                PartySyncService.updateProfile(
+                    context = getApplication(),
+                    phone = ownerPhone.trim(),
+                    businessName = businessName.trim(),
+                    currencySymbol = currencySymbol.ifBlank { "৳" }
+                ).onSuccess { profile ->
+                    _partySyncState.value = _partySyncState.value.copy(
+                        phone = profile.phone,
+                        businessName = profile.businessName
+                    )
+                }
+            }
             if (firstCustomerName.isNotBlank()) {
                 val appCtx = getApplication<Application>()
                 val resolvedPhoto = lookupAndSaveContactPhotoForPhone(appCtx, firstCustomerPhone, "customer_new")
@@ -1245,6 +1366,12 @@ class LedgerViewModel(
             repository.updateGooglePhotoUrl(fetchedGooglePhoto)
         }
         _signedInEmail.value = GoogleDocsSyncService.getSignedInEmail(appContext)
+        val syncedEmail = _signedInEmail.value.orEmpty()
+        if (syncedEmail.isNotBlank()) {
+            viewModelScope.launch {
+                tryAutoConnectPartySyncForGoogleEmail(syncedEmail, ignoreExplicitSignOut = true)
+            }
+        }
         val currentSettings = currentSettingsSnapshot()
         val isBn = !currentSettings.language.equals("EN", ignoreCase = true)
         val tombstones = repository.getPendingDeletionTombstones()
@@ -1673,6 +1800,9 @@ class LedgerViewModel(
     }
 
     fun retryOfflineCloudSync() {
+        if (_partySyncState.value.isSignedIn && checkIsOnline()) {
+            pullPartySyncDelta(showBanner = true, pushPendingAfterPull = true)
+        }
         triggerAutoSyncGoogleDocsIfConfigured(
             delayMillis = 0L,
             notifyOnOfflineRecovery = true,
@@ -1685,12 +1815,30 @@ class LedgerViewModel(
         notifyOnOfflineRecovery: Boolean = false,
         forceEvenIfAutoSyncOff: Boolean = false
     ) {
+        val myPushId = googleAutoPushSeq.incrementAndGet()
         autoPushJob?.cancel()
         autoPushJob = viewModelScope.launch {
-            if (delayMillis > 0L) {
-                delay(delayMillis)
+            var markedSyncing = false
+            try {
+                val preSettings = currentSettingsSnapshot()
+                val hasCloudTarget = preSettings.syncedGoogleDocId.isNotBlank() ||
+                    preSettings.syncedGoogleSheetId.isNotBlank()
+                if ((preSettings.autoSyncGoogleDocs || forceEvenIfAutoSyncOff) &&
+                    hasCloudTarget &&
+                    checkIsOnline()
+                ) {
+                    _isSyncingGoogleDocs.value = true
+                    markedSyncing = true
+                }
+                if (delayMillis > 0L) {
+                    delay(delayMillis)
+                }
+                performAutoPushInternal(notifyOnOfflineRecovery, forceEvenIfAutoSyncOff)
+            } finally {
+                if (markedSyncing && googleAutoPushSeq.get() == myPushId && !syncMutex.isLocked) {
+                    _isSyncingGoogleDocs.value = false
+                }
             }
-            performAutoPushInternal(notifyOnOfflineRecovery, forceEvenIfAutoSyncOff)
         }
     }
 
@@ -1923,7 +2071,10 @@ class LedgerViewModel(
             }
 
             var token = authOutcome.accessToken
-            _isSyncingGoogleDocs.value = true
+            // Keep silent background metadata checks spinner-free; only show spinner on manual sync or actual pull.
+            if (isManual) {
+                _isSyncingGoogleDocs.value = true
+            }
             var mergedAny = false
             var cloudCheckSucceeded = false
             val isBn = !currentSettings.language.equals("EN", ignoreCase = true)
@@ -1950,6 +2101,7 @@ class LedgerViewModel(
                             if (!isManual && (System.currentTimeMillis() - lastLocalMutationAtMillis.get() < 8000L)) {
                                 return@withLock false
                             }
+                            _isSyncingGoogleDocs.value = true
                             val pullRes = GoogleDocsSyncService.pullLedgerFromGoogleDoc(token, docId)
                             if (pullRes.isSuccess) {
                                 if (!isManual && (System.currentTimeMillis() - lastLocalMutationAtMillis.get() < 8000L)) {
@@ -1997,6 +2149,7 @@ class LedgerViewModel(
                         if (!isManual && (System.currentTimeMillis() - lastLocalMutationAtMillis.get() < 8000L)) {
                             return@withLock false
                         }
+                        _isSyncingGoogleDocs.value = true
                         val (nextToken, pullRes) = withTokenRefresh(appContext, token) { tok ->
                             GoogleDocsSyncService.pullLedgerFromGoogleSheet(tok, sheetId)
                         }
@@ -2499,6 +2652,7 @@ class LedgerViewModel(
                                 displayName = profile.displayName,
                                 phone = profile.phone,
                                 businessName = profile.businessName,
+                                lastPullAtMillis = 0L,
                                 isBusy = false
                             )
                             if (businessName.isNotBlank() || phone.isNotBlank()) {
@@ -2515,7 +2669,7 @@ class LedgerViewModel(
                                 "✅ 2-Way Party Sync signed in (${profile.email})"
                             }
                             onComplete(true)
-                            pullPartySyncDelta(showBanner = false)
+                            pullPartySyncDelta(showBanner = false, pushPendingAfterPull = true)
                         },
                         onFailure = { err ->
                             _partySyncState.value = _partySyncState.value.copy(isBusy = false)
@@ -2654,7 +2808,22 @@ class LedgerViewModel(
         val appCtx = getApplication<Application>()
         viewModelScope.launch {
             _partySyncState.value = _partySyncState.value.copy(isBusy = true)
-            val localUuid = java.util.UUID.randomUUID().toString()
+            val matchingReq = _partySyncState.value.incomingRequests.firstOrNull { it.ledgerId == ledgerId }
+            val normReqPhone = matchingReq?.ownerPhone?.let { PartySyncService.normalizePhoneNumber(it) }.orEmpty()
+            val localCustomerMatch = if (accept && normReqPhone.length >= 7) {
+                repository.getAllCustomersSnapshot().firstOrNull {
+                    PartySyncService.normalizePhoneNumber(it.phone) == normReqPhone
+                }
+            } else {
+                null
+            }
+            val localUuid = if (localCustomerMatch != null) {
+                repository.ensureCustomerAndTransactionsHaveUuids(localCustomerMatch.id)?.first?.uuid
+                    ?.takeIf { it.isNotBlank() }
+                    ?: java.util.UUID.randomUUID().toString()
+            } else {
+                java.util.UUID.randomUUID().toString()
+            }
             val res = PartySyncService.respondToRequest(appCtx, ledgerId, accept, localUuid)
             val isBn = !currentSettingsSnapshot().language.equals("EN", ignoreCase = true)
             res.fold(
@@ -2695,6 +2864,7 @@ class LedgerViewModel(
             val isBn = !currentSettingsSnapshot().language.equals("EN", ignoreCase = true)
             res.fold(
                 onSuccess = { status ->
+                    TransactionNotificationHelper.markTransactionNotified(appCtx, tx.uuid)
                     repository.updateTransactionSyncStatus(transactionId, status)
                     _statusBannerMessage.value = if (confirm) {
                         if (isBn) "✅ লেনদেনটি নিশ্চিত করা হয়েছে" else "✅ Entry confirmed"
@@ -2709,53 +2879,437 @@ class LedgerViewModel(
         }
     }
 
+    private suspend fun handlePartySyncUnauthorized(appCtx: Context) {
+        PartySyncService.signOut(appCtx, userInitiated = false)
+        _partySyncState.value = PartySyncUiState()
+        val isBn = !currentSettingsSnapshot().language.equals("EN", ignoreCase = true)
+        _statusBannerMessage.value = if (isBn) {
+            "⚠️ পার্টি সিঙ্ক সেশন শেষ হয়েছে — সেটিংস → ২-ওয়ে পার্টি সিঙ্কে আবার সাইন ইন করুন"
+        } else {
+            "⚠️ Cloud sync session expired — please sign in again in Settings → 2-Way Party Sync"
+        }
+    }
+
+    private suspend fun tryAutoConnectPartySyncForGoogleEmail(
+        email: String,
+        ignoreExplicitSignOut: Boolean
+    ) {
+        val cleanEmail = email.trim()
+        if (cleanEmail.isBlank() || !checkIsOnline()) return
+        val appCtx = getApplication<Application>()
+        if (!ignoreExplicitSignOut && PartySyncService.wasExplicitlySignedOut(appCtx)) return
+        val currentState = _partySyncState.value
+        if (currentState.isSignedIn && currentState.email.equals(cleanEmail, ignoreCase = true)) return
+
+        val tokenRes = PartySyncService.acquireBasicGoogleToken(appCtx, cleanEmail)
+        if (tokenRes !is PartyGoogleTokenResult.Token) return
+        val curr = currentSettingsSnapshot()
+        val authRes = PartySyncService.authenticateWithGoogle(
+            context = appCtx,
+            googleAccessToken = tokenRes.accessToken,
+            phone = curr.ownerPhone,
+            businessName = curr.businessName,
+            currencySymbol = curr.currencySymbol.ifBlank { "৳" }
+        )
+        authRes.onSuccess { profile ->
+            if ((curr.ownerPhone.isBlank() && profile.phone.isNotBlank()) ||
+                (curr.businessName.isBlank() && profile.businessName.isNotBlank())
+            ) {
+                repository.updateBusinessSettings(
+                    businessName = curr.businessName.ifBlank { profile.businessName },
+                    ownerPhone = curr.ownerPhone.ifBlank { profile.phone },
+                    currencySymbol = curr.currencySymbol.ifBlank { profile.currencySymbol }
+                )
+            }
+            _partySyncState.value = _partySyncState.value.copy(
+                isSignedIn = true,
+                userId = profile.userId,
+                email = profile.email,
+                displayName = profile.displayName,
+                phone = profile.phone,
+                businessName = profile.businessName,
+                lastPullAtMillis = 0L,
+                isBusy = false
+            )
+            pullPartySyncDelta(showBanner = false, pushPendingAfterPull = true)
+        }
+    }
+
+    private suspend fun <T> withPartySyncIndicator(block: suspend () -> T): T {
+        if (activePartySyncOps.incrementAndGet() > 0) {
+            _isSyncingPartyCloud.value = true
+        }
+        return try {
+            block()
+        } finally {
+            if (activePartySyncOps.decrementAndGet() <= 0) {
+                activePartySyncOps.set(0)
+                _isSyncingPartyCloud.value = false
+            }
+        }
+    }
+
+    private suspend fun syncPendingLocalChangesToCloudflare(excludeTxUuids: Set<String> = emptySet()) {
+        if (!_partySyncState.value.isSignedIn || !checkIsOnline()) return
+        if (!isPushingPendingPartySync.compareAndSet(false, true)) return
+        val appCtx = getApplication<Application>()
+        try {
+            val lastPushAt = PartySyncService.getLastPushAtMillis(appCtx)
+            val curr = currentSettingsSnapshot()
+            val currencySymbol = curr.currencySymbol.ifBlank { "৳" }
+            val customers = repository.getAllCustomersSnapshot()
+            val allTxs = repository.getAllTransactionsSnapshot()
+            val customersById = customers.associateBy { it.id }
+
+            val customersNeedingShare = customers.filter { it.sharedLedgerId.isNullOrBlank() }
+            val txsNeedingPush = allTxs.filter { tx ->
+                !tx.addedByRemote &&
+                    tx.updatedAt > lastPushAt &&
+                    tx.uuid !in excludeTxUuids &&
+                    !customersById[tx.customerId]?.sharedLedgerId.isNullOrBlank()
+            }
+            if (customersNeedingShare.isEmpty() && txsNeedingPush.isEmpty()) return
+
+            withPartySyncIndicator {
+                val justSharedCustomerIds = mutableSetOf<Long>()
+                var hadFailure = false
+                var unauthorized = false
+
+                for (customer in customersNeedingShare) {
+                    if (!_partySyncState.value.isSignedIn || !checkIsOnline()) break
+                    val ensured = repository.ensureCustomerAndTransactionsHaveUuids(customer.id) ?: continue
+                    val (cust, txs) = ensured
+                    val res = PartySyncService.shareLedger(
+                        context = appCtx,
+                        customer = cust,
+                        transactions = txs,
+                        currencySymbol = currencySymbol,
+                        sendLinkRequest = false
+                    )
+                    res.fold(
+                        onSuccess = { outcome ->
+                            repository.updateCustomerShareInfo(customer.id, outcome.ledger)
+                            justSharedCustomerIds.add(customer.id)
+                        },
+                        onFailure = { err ->
+                            if ((err as? HttpStatusException)?.code == 401) {
+                                handlePartySyncUnauthorized(appCtx)
+                                unauthorized = true
+                            } else {
+                                hadFailure = true
+                            }
+                        }
+                    )
+                    if (unauthorized) return@withPartySyncIndicator
+                }
+
+                for (tx in txsNeedingPush) {
+                    if (!_partySyncState.value.isSignedIn || !checkIsOnline()) break
+                    if (tx.customerId in justSharedCustomerIds) continue
+                    val customer = customersById[tx.customerId] ?: continue
+                    val ledgerId = customer.sharedLedgerId?.takeIf { it.isNotBlank() } ?: continue
+                    val safeTx = if (tx.uuid.isBlank()) {
+                        repository.ensureTransactionUuid(tx.id) ?: tx
+                    } else {
+                        tx
+                    }
+                    if (safeTx.uuid in excludeTxUuids) continue
+                    val pushRes = PartySyncService.pushTransaction(appCtx, ledgerId, safeTx, isDeleted = false)
+                    pushRes.onFailure { err ->
+                        if ((err as? HttpStatusException)?.code == 401) {
+                            handlePartySyncUnauthorized(appCtx)
+                            unauthorized = true
+                        } else {
+                            hadFailure = true
+                        }
+                    }
+                    if (unauthorized) return@withPartySyncIndicator
+                }
+
+                if (!hadFailure) {
+                    _isSyncFailedOfflineMode.value = false
+                    PartySyncService.saveLastPushAtMillis(appCtx, maxOf(lastPushAt, System.currentTimeMillis()))
+                } else {
+                    _isSyncFailedOfflineMode.value = true
+                }
+            }
+        } finally {
+            isPushingPendingPartySync.set(false)
+        }
+    }
+
+    private suspend fun syncCustomerToCloudflareIfSignedIn(
+        customerId: Long,
+        sendLinkRequest: Boolean = false
+    ) {
+        if (!_partySyncState.value.isSignedIn || !checkIsOnline()) return
+        val appCtx = getApplication<Application>()
+        withPartySyncIndicator {
+            val ensured = repository.ensureCustomerAndTransactionsHaveUuids(customerId) ?: return@withPartySyncIndicator
+            val (cust, txs) = ensured
+            val curr = currentSettingsSnapshot()
+            val currencySymbol = curr.currencySymbol.ifBlank { "৳" }
+            val res = PartySyncService.shareLedger(
+                context = appCtx,
+                customer = cust,
+                transactions = txs,
+                currencySymbol = currencySymbol,
+                sendLinkRequest = sendLinkRequest
+            )
+            res.fold(
+                onSuccess = { outcome ->
+                    _isSyncFailedOfflineMode.value = false
+                    repository.updateCustomerShareInfo(customerId, outcome.ledger)
+                },
+                onFailure = { err ->
+                    if ((err as? HttpStatusException)?.code == 401) {
+                        handlePartySyncUnauthorized(appCtx)
+                    } else {
+                        _isSyncFailedOfflineMode.value = true
+                        val isBn = !curr.language.equals("EN", ignoreCase = true)
+                        _statusBannerMessage.value = if (isBn) {
+                            "⚠️ ওয়েব খাতায় সিঙ্ক ব্যর্থ হয়েছে: ${err.localizedMessage ?: "আবার চেষ্টা করুন"}"
+                        } else {
+                            "⚠️ Could not sync entry to Web App: ${err.localizedMessage ?: "try Sync All"}"
+                        }
+                    }
+                }
+            )
+        }
+    }
+
     private suspend fun pushSingleTransactionToPartySync(
         ledgerId: String,
         tx: TransactionEntity,
         isDeleted: Boolean
     ) {
         val appCtx = getApplication<Application>()
-        val safeTx = if (tx.uuid.isBlank()) {
-            repository.ensureTransactionUuid(tx.id) ?: tx
-        } else {
-            tx
-        }
-        PartySyncService.pushTransaction(appCtx, ledgerId, safeTx, isDeleted)
-    }
-
-    fun pullPartySyncDelta(showBanner: Boolean = true) {
-        val appCtx = getApplication<Application>()
-        if (!_partySyncState.value.isSignedIn || !checkIsOnline()) return
-        viewModelScope.launch {
-            val since = PartySyncService.getLastPullAtMillis(appCtx)
-            val res = PartySyncService.pullDelta(appCtx, since)
-            val isBn = !currentSettingsSnapshot().language.equals("EN", ignoreCase = true)
+        withPartySyncIndicator {
+            val safeTx = if (tx.uuid.isBlank()) {
+                repository.ensureTransactionUuid(tx.id) ?: tx
+            } else {
+                tx
+            }
+            val res = PartySyncService.pushTransaction(appCtx, ledgerId, safeTx, isDeleted)
             res.fold(
-                onSuccess = { outcome ->
-                    val applied = repository.applyRemotePartySyncDelta(
-                        ledgers = outcome.ledgers,
-                        transactions = outcome.transactions,
-                        myUserId = _partySyncState.value.userId
-                    )
-                    PartySyncService.saveLastPullAtMillis(appCtx, outcome.serverTime)
-                    _partySyncState.value = _partySyncState.value.copy(
-                        incomingRequests = outcome.incomingRequests,
-                        lastPullAtMillis = outcome.serverTime
-                    )
-                    if (showBanner) {
-                        _statusBannerMessage.value = if (isBn) {
-                            "✅ পার্টি সিঙ্ক সম্পন্ন ($applied টি আপডেট)"
-                        } else {
-                            "✅ Party sync complete ($applied updates)"
-                        }
-                    }
+                onSuccess = {
+                    _isSyncFailedOfflineMode.value = false
                 },
                 onFailure = { err ->
-                    if (showBanner) {
-                        _statusBannerMessage.value = err.localizedMessage ?: "Party sync pull failed"
+                    if ((err as? HttpStatusException)?.code == 401) {
+                        handlePartySyncUnauthorized(appCtx)
+                    } else {
+                        _isSyncFailedOfflineMode.value = true
+                        val isBn = !currentSettingsSnapshot().language.equals("EN", ignoreCase = true)
+                        _statusBannerMessage.value = if (isBn) {
+                            "⚠️ ওয়েব খাতায় লেনদেন পাঠানো যায়নি: ${err.localizedMessage ?: "ইন্টারনেট পরীক্ষা করুন"}"
+                        } else {
+                            "⚠️ Web sync push failed: ${err.localizedMessage ?: "check connection"}"
+                        }
                     }
                 }
             )
+        }
+    }
+
+    fun pullPartySyncDelta(
+        showBanner: Boolean = true,
+        pushPendingAfterPull: Boolean = true
+    ) {
+        val appCtx = getApplication<Application>()
+        if (!_partySyncState.value.isSignedIn || !checkIsOnline()) return
+        if (!isPullingPartySync.compareAndSet(false, true)) return
+        viewModelScope.launch {
+            try {
+                val runPull: suspend () -> Unit = {
+                    val since = PartySyncService.getLastPullAtMillis(appCtx)
+                    val res = PartySyncService.pullDelta(appCtx, since)
+                    val isBn = !currentSettingsSnapshot().language.equals("EN", ignoreCase = true)
+                    res.fold(
+                        onSuccess = { outcome ->
+                            _isSyncFailedOfflineMode.value = false
+                            val applied = repository.applyRemotePartySyncDelta(
+                                ledgers = outcome.ledgers,
+                                transactions = outcome.transactions,
+                                myUserId = _partySyncState.value.userId
+                            )
+                            PartySyncService.saveLastPullAtMillis(appCtx, outcome.serverTime)
+                            _partySyncState.value = _partySyncState.value.copy(
+                                incomingRequests = outcome.incomingRequests,
+                                lastPullAtMillis = outcome.serverTime
+                            )
+
+                            val currSettings = currentSettingsSnapshot()
+                            val currSymbol = currSettings.currencySymbol.ifBlank { "৳" }
+                            val namesByLedger = HashMap<String, String>()
+                            outcome.ledgers.forEach { l ->
+                                val nm = if (l.isOwner) l.partyName else l.ownerDisplayName
+                                if (nm.isNotBlank()) namesByLedger[l.ledgerId] = nm
+                            }
+                            val pendingIncomingTriples = outcome.transactions
+                                .filter { it.addedByRemote && !it.isDeleted && it.confirmationStatus == "PENDING" }
+                                .map { tx ->
+                                    val who = namesByLedger[tx.ledgerId].orEmpty().ifBlank {
+                                        if (isBn) "একটি হিসাব" else "A connection"
+                                    }
+                                    val amtText = LocalizationProvider.formatAmount(tx.amount, currSymbol, isBn)
+                                    Triple(tx.id, who, amtText)
+                                }
+                            val unseenTxCount = TransactionNotificationHelper.notifyNewIncomingTransactions(
+                                context = appCtx,
+                                newPendingTxs = pendingIncomingTriples,
+                                isBn = isBn,
+                                postSystemNotification = !isAppInForeground
+                            )
+                            if (!isAppInForeground) {
+                                TransactionNotificationHelper.notifyNewLinkRequests(
+                                    context = appCtx,
+                                    requests = outcome.incomingRequests,
+                                    isBn = isBn
+                                )
+                            } else if (unseenTxCount > 0 && !showBanner) {
+                                _statusBannerMessage.value = if (isBn) {
+                                    "🔔 নতুন লেনদেন এসেছে — হোম স্ক্রিনে কনফার্ম করুন"
+                                } else {
+                                    "🔔 New incoming entry — confirm on Home"
+                                }
+                            }
+
+                            if (showBanner) {
+                                _statusBannerMessage.value = if (isBn) {
+                                    "✅ পার্টি সিঙ্ক সম্পন্ন ($applied টি আপডেট)"
+                                } else {
+                                    "✅ Party sync complete ($applied updates)"
+                                }
+                            }
+                            if (pushPendingAfterPull) {
+                                val pulledUuids = outcome.transactions.map { it.id }.toSet()
+                                syncPendingLocalChangesToCloudflare(excludeTxUuids = pulledUuids)
+                            }
+                        },
+                        onFailure = { err ->
+                            if ((err as? HttpStatusException)?.code == 401) {
+                                handlePartySyncUnauthorized(appCtx)
+                            } else {
+                                _isSyncFailedOfflineMode.value = true
+                                if (showBanner) {
+                                    _statusBannerMessage.value = err.localizedMessage ?: "Party sync pull failed"
+                                }
+                            }
+                        }
+                    )
+                }
+                if (showBanner) {
+                    withPartySyncIndicator { runPull() }
+                } else {
+                    runPull()
+                }
+            } finally {
+                isPullingPartySync.set(false)
+            }
+        }
+    }
+
+    fun generateWebLoginCode() {
+        val state = _partySyncState.value
+        if (!state.isSignedIn || state.isBusy) return
+        val appCtx = getApplication<Application>()
+        viewModelScope.launch {
+            _partySyncState.value = _partySyncState.value.copy(isBusy = true)
+            val isBn = !currentSettingsSnapshot().language.equals("EN", ignoreCase = true)
+            val res = PartySyncService.requestWebLoginCode(appCtx)
+            res.fold(
+                onSuccess = { outcome ->
+                    _partySyncState.value = _partySyncState.value.copy(
+                        isBusy = false,
+                        webLoginCode = outcome.code,
+                        webLoginCodeExpiresAt = outcome.expiresAt
+                    )
+                    _statusBannerMessage.value = if (isBn) {
+                        "✅ ওয়েব লগইন কোড তৈরি হয়েছে (৫ মিনিট মেয়াদ)"
+                    } else {
+                        "✅ Web Login Code ready (valid 5 min)"
+                    }
+                },
+                onFailure = { err ->
+                    _partySyncState.value = _partySyncState.value.copy(isBusy = false)
+                    _statusBannerMessage.value = err.localizedMessage ?: "Could not create Web Login Code"
+                }
+            )
+        }
+    }
+
+    fun syncAllCustomersToCloudflareWeb() {
+        val state = _partySyncState.value
+        if (!state.isSignedIn || state.isBusy) return
+        val appCtx = getApplication<Application>()
+        viewModelScope.launch {
+            val curr = currentSettingsSnapshot()
+            val isBn = !curr.language.equals("EN", ignoreCase = true)
+            if (!checkIsOnline()) {
+                _statusBannerMessage.value = if (isBn) "ইন্টারনেট সংযোগ নেই" else "No internet connection"
+                return@launch
+            }
+            _partySyncState.value = _partySyncState.value.copy(isBusy = true)
+            try {
+                val customerIds = repository.getAllCustomersSnapshot().map { it.id }
+                val currencySymbol = curr.currencySymbol.ifBlank { "৳" }
+                var synced = 0
+                var failed = 0
+                for (customerId in customerIds) {
+                    val ensured = repository.ensureCustomerAndTransactionsHaveUuids(customerId)
+                    if (ensured == null) {
+                        failed++
+                        continue
+                    }
+                    val (cust, txs) = ensured
+                    val existingLedgerId = cust.sharedLedgerId
+                    if (!existingLedgerId.isNullOrBlank() && cust.sharedLinkStatus == "LINKED") {
+                        var txPushFailed = false
+                        for (localTx in txs) {
+                            if (localTx.addedByRemote) continue
+                            val pushRes = PartySyncService.pushTransaction(appCtx, existingLedgerId, localTx, isDeleted = false)
+                            if (pushRes.isFailure) {
+                                txPushFailed = true
+                                break
+                            }
+                        }
+                        if (txPushFailed) failed++ else synced++
+                    } else {
+                        val res = PartySyncService.shareLedger(
+                            context = appCtx,
+                            customer = cust,
+                            transactions = txs,
+                            currencySymbol = currencySymbol,
+                            sendLinkRequest = false
+                        )
+                        res.fold(
+                            onSuccess = { outcome ->
+                                repository.updateCustomerShareInfo(customerId, outcome.ledger)
+                                synced++
+                            },
+                            onFailure = {
+                                failed++
+                            }
+                        )
+                    }
+                }
+                _statusBannerMessage.value = if (failed == 0) {
+                    if (isBn) {
+                        "✅ $synced টি কাস্টমার ওয়েব খাতায় সিঙ্ক হয়েছে"
+                    } else {
+                        "✅ Synced $synced customers to Web App"
+                    }
+                } else {
+                    if (isBn) {
+                        "⚠️ $synced টি সিঙ্ক হয়েছে, $failed টি ব্যর্থ হয়েছে"
+                    } else {
+                        "⚠️ Synced $synced customers, $failed failed"
+                    }
+                }
+            } finally {
+                _partySyncState.value = _partySyncState.value.copy(isBusy = false)
+            }
         }
     }
 }

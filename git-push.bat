@@ -4,6 +4,7 @@ chcp 65001 >nul
 cd /d "%~dp0"
 
 set "APP_NAME=TK Pro"
+set "APP_APK_PREFIX=TK-Pro"
 set "APP_APK_NAME=TK-Pro-release.apk"
 set "NO_PAUSE=0"
 
@@ -183,7 +184,7 @@ echo [3/3] Found release APK:
 powershell -NoProfile -Command "$f=Get-Item -LiteralPath $env:APK_PATH; $mb=[Math]::Round($f.Length/1MB,2); Write-Host ('  Path     : '+$f.FullName); Write-Host ('  Size     : '+$mb+' MB'); Write-Host ('  Modified : '+$f.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss'))"
 echo.
 echo Push APK to GitHub?
-echo   [1] Upload to GitHub Releases tag %APP_TAG% ^(Recommended, keeps Git fast^)
+echo   [1] Upload %APP_APK_PREFIX%-%APP_TAG%.apk to GitHub Releases tag %APP_TAG% ^(Recommended^)
 echo   [2] Copy APK into repo releases\%APP_APK_NAME% ^& git push
 echo   [3] Skip APK upload
 echo.
@@ -203,26 +204,73 @@ if errorlevel 1 (
     echo [ERROR] gh CLI not found. Cannot upload GitHub Release.
     goto end_fail
 )
+
+set "REL_TAG=%APP_TAG%"
 echo.
-echo Checking GitHub Release %APP_TAG%...
-gh release view "%APP_TAG%" >nul 2>&1
-if errorlevel 1 (
-    echo Creating new GitHub Release %APP_TAG% with %APP_APK_NAME%...
-    gh release create "%APP_TAG%" "%APK_PATH%" --title "%APP_NAME% %APP_TAG%" --notes "Minified release APK %APP_TAG% (versionCode %CUR_CODE%)."
-) else (
-    echo Release %APP_TAG% already exists. Updating APK asset...
-    gh release upload "%APP_TAG%" "%APK_PATH%" --clobber
+echo Checking GitHub Release %REL_TAG%...
+gh release view "%REL_TAG%" >nul 2>&1
+if errorlevel 1 goto create_new_release
+
+echo [WARNING] GitHub Release %REL_TAG% ALREADY exists!
+echo   [1] Update existing release %REL_TAG% ^(replace APK asset^)
+echo   [2] Enter a NEW release tag instead ^(e.g. v1.1.2^)
+echo   [3] Cancel APK upload
+echo.
+set "EXIST_CHOICE="
+set /p "EXIST_CHOICE=Choose [1/2/3] ^(Enter = 1^): "
+if not defined EXIST_CHOICE set "EXIST_CHOICE=1"
+if "%EXIST_CHOICE%"=="3" (
+    echo [OK] Cancelled APK upload.
+    goto end_ok
 )
-if errorlevel 1 (
-    echo [ERROR] GitHub Release upload failed! Make sure gh auth is active and repo has a GitHub remote.
+if "%EXIST_CHOICE%"=="2" goto ask_custom_tag
+goto update_existing_release
+
+:ask_custom_tag
+set "CUSTOM_TAG="
+set /p "CUSTOM_TAG=Enter new tag name ^(e.g. v1.1.2^): "
+if not defined CUSTOM_TAG goto end_ok
+set "REL_TAG=%CUSTOM_TAG%"
+goto create_new_release
+
+:update_existing_release
+
+set "VER_APK=%TEMP%\%APP_APK_PREFIX%-%REL_TAG%.apk"
+copy /Y "%APK_PATH%" "%VER_APK%" >nul
+echo Uploading %APP_APK_PREFIX%-%REL_TAG%.apk to existing release %REL_TAG%...
+gh release upload "%REL_TAG%" "%VER_APK%" --clobber
+set "UP_ERR=%ERRORLEVEL%"
+if exist "%VER_APK%" del /q "%VER_APK%" >nul 2>&1
+if not "%UP_ERR%"=="0" (
+    echo [ERROR] GitHub Release upload failed!
     goto end_fail
 )
+goto release_done
+
+:create_new_release
+set "VER_APK=%TEMP%\%APP_APK_PREFIX%-%REL_TAG%.apk"
+copy /Y "%APK_PATH%" "%VER_APK%" >nul
+set "TMP_NOTES=%TEMP%\gh_notes_%RANDOM%.txt"
+powershell -NoProfile -Command "$f=Get-Item -LiteralPath $env:APK_PATH; $h=(Get-FileHash -LiteralPath $env:APK_PATH -Algorithm SHA256).Hash; $mb=[Math]::Round($f.Length/1MB,2); $txt = '### ' + $env:APP_NAME + ' ' + $env:REL_TAG + [Environment]::NewLine + [Environment]::NewLine + '- **Version:** `' + $env:REL_TAG + '` (versionCode `' + $env:CUR_CODE + '`)' + [Environment]::NewLine + '- **APK File:** `' + $env:APP_APK_PREFIX + '-' + $env:REL_TAG + '.apk` (Minified R8 Release)' + [Environment]::NewLine + '- **Size:** `' + $mb + ' MB` (' + $f.Length + ' bytes)' + [Environment]::NewLine + '- **SHA-256:** `' + $h + '`'; [IO.File]::WriteAllText($env:TMP_NOTES, $txt, (New-Object Text.UTF8Encoding($false)))"
+echo Creating NEW GitHub Release %REL_TAG% with %APP_APK_PREFIX%-%REL_TAG%.apk...
+gh release create "%REL_TAG%" "%VER_APK%" --title "%APP_NAME% %REL_TAG%" --notes-file "%TMP_NOTES%" --latest
+set "CR_ERR=%ERRORLEVEL%"
+if exist "%VER_APK%" del /q "%VER_APK%" >nul 2>&1
+if exist "%TMP_NOTES%" del /q "%TMP_NOTES%" >nul 2>&1
+if not "%CR_ERR%"=="0" (
+    echo [ERROR] GitHub Release create failed! Make sure gh auth is active and repo has a GitHub remote.
+    goto end_fail
+)
+
+:release_done
 echo.
-for /f "usebackq delims=" %%U in (`gh release view "%APP_TAG%" --json url -q .url 2^>nul`) do set "REL_URL=%%U"
+set "REL_URL="
+for /f "usebackq delims=" %%U in (`gh release view "%REL_TAG%" --json url -q .url 2^>nul`) do set "REL_URL=%%U"
 echo ==================================================
 echo   RELEASE APK UPLOADED SUCCESSFULLY
-echo   Tag : %APP_TAG%
-if defined REL_URL echo   URL : %REL_URL%
+echo   Tag  : %REL_TAG%
+echo   File : %APP_APK_PREFIX%-%REL_TAG%.apk
+if defined REL_URL echo   URL  : %REL_URL%
 echo ==================================================
 goto end_ok
 

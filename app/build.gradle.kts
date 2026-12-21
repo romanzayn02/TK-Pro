@@ -14,8 +14,8 @@ android {
     applicationId = "com.rzlabs.tkpro"
     minSdk = 24
     targetSdk = 36
-    versionCode = 2
-    versionName = "1.1.0"
+    versionCode = 3
+    versionName = "1.1.1"
     buildConfigField("String", "PARTY_SYNC_BASE_URL", "\"https://tk-pro.rzlabs.workers.dev\"")
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

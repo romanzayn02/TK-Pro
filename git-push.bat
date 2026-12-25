@@ -264,6 +264,10 @@ if not "%CR_ERR%"=="0" (
 
 :release_done
 echo.
+echo Cleaning up older GitHub Releases ^(keeping only %REL_TAG%^)...
+gh release edit "%REL_TAG%" --latest >nul 2>&1
+powershell -NoProfile -Command "$raw = gh release list --limit 100 --json tagName 2>$null; if ($LASTEXITCODE -eq 0 -and $raw) { $rels = $raw | ConvertFrom-Json; foreach ($r in $rels) { $t = $r.tagName; if ($t -and $t -ne $env:REL_TAG) { Write-Host ('  Deleting old release: ' + $t); gh release delete $t --yes --cleanup-tag | Out-Null; git tag -d $t 2>$null | Out-Null } } }"
+echo.
 set "REL_URL="
 for /f "usebackq delims=" %%U in (`gh release view "%REL_TAG%" --json url -q .url 2^>nul`) do set "REL_URL=%%U"
 echo ==================================================
